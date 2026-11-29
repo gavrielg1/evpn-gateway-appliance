@@ -568,10 +568,10 @@ prerequisites are merged. The sequence is review/merge order, not stacked ancest
 
 | Phase | Planned scope | Acceptance evidence |
 | --- | --- | --- |
-| `01-design-documentation` | `plans/context/evpn-aws/aap.md` | Clear baseline/new-work boundaries and valid links |
-| `02-aap-initialization` | Shared Projects, inventory/source, credential references, runtime EE and capacity | Reapplication/sync, no templates referencing missing playbooks |
-| `03-operation-deploy` | Adapter, validation, stable identity, deploy JT and focused tests | Existing deploy reused, invalid input rejected, identity preserved |
-| `04-operation-add-stretch` | Complete additive target, live preflights and Collection preservation guards | Preservation, conflict rejection and safe retry |
-| `05-operation-health-check` | Health binding, classification and configurable schedule | Canonical no-change execution and failure propagation |
-| `06-operation-upgrade` | Catalog/source and peer binding around the separate Collection upgrade, EE artifact access and integration tests | Merged dependency and real VM safety/recovery qualification; product guards resolved |
-| `07-rbac-gitops-prod-approval` | Workflow governance, RBAC, webhook/revision binding and common serialization | Live approval, authorization, context and concurrency qualification |
+| `aap-design-documentation` | `plans/context/evpn-aws/aap.md` | Clear baseline/new-work boundaries and valid links |
+| `aap-aap-initialization` | Shared Projects, inventory/source, credential references, runtime EE and capacity | Reapplication/sync, no templates referencing missing playbooks |
+| `aap-operation-deploy` | Adapter, validation, stable identity, deploy JT and focused tests | Existing deploy reused, invalid input rejected, identity preserved |
+| `aap-operation-add-stretch` | Complete additive target, live preflights and Collection preservation guards | Preservation, conflict rejection and safe retry |
+| `aap-operation-health-check` | Health binding, classification and configurable schedule | Canonical no-change execution and failure propagation |
+| `aap-operation-upgrade` | Catalog/source and peer binding around the separate Collection upgrade, EE artifact access and integration tests | Merged dependency and real VM safety/recovery qualification; product guards resolved |
+| `aap-rbac-gitops-prod-approval` | Workflow governance, RBAC, webhook/revision binding and common serialization | Live approval, authorization, context and concurrency qualification |
