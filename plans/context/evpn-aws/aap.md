@@ -1,577 +1,582 @@
 # EVPN Gateway AAP integration plan
 
-Ansible Automation Platform (AAP) will expose controlled lifecycle operations
-around the existing `network.evpn_gateway` Collection. The Collection will own
-product automation, while AAP will provide Git-backed inputs, operator workflows
-and auditable change approval.
+Integrate `network.evpn_gateway` with Ansible Automation Platform (AAP) through
+native Job Templates, surveys, workflows, approval, schedules, webhooks and RBAC.
+The Collection will retain product validation and gateway lifecycle behavior;
+the AAP layer will bind reviewed inputs, credentials, execution resources and
+authorization to those operations.
 
-This design was reviewed against `main` at
-`eb17e849327f50a695845ba39cfc08aa99d2c8c6`.
+This combined HLD/LLD addresses [CORENET-7509](https://redhat.atlassian.net/browse/CORENET-7509).
+The design was reviewed against local `main` at
+`37db45cc7056a6d55c698c81717570d150e5781a`. Source behavior below refers to that
+baseline; future interfaces and paths are identified as implementation work.
+The first delivery will combine shared initialization, Deploy and Health-Check,
+including their native RBAC, Deploy approval workflow and health schedule.
+Add-stretch, upgrade and stronger GitOps execution-context guarantees will follow.
+
+## Requirements and scope
+
+| Criterion | Required behavior | First delivery and follow-up boundary |
+| --- | --- | --- |
+| 4.1.1 Deploy | Full deployment with survey prompts for stretches, ASNs and transport | Included: required survey adapter to the existing Collection model and canonical deploy |
+| 4.1.2 Add-stretch | Day-2 VLAN addition with survey prompts | Follow-up: Collection preservation safeguards and a thin adapter; no initial template or stub |
+| 4.1.3 Health-check | Scheduled, no-change validation with explicit failures | Included: canonical health adapter, health-only access and configurable native schedule |
+| 4.1.4 Upgrade | Gateway bootc image update with rolling strategy | Follow-up: integrate the final reviewed Collection bootc lifecycle; no initial template or stub |
+| 4.1.5 GitOps | Deploy trigger from the inventory repository | Partial: optional native Deploy workflow receiver; complete survey-input delivery and exact event/revision/context binding remain follow-up work |
+| 4.1.6 RBAC | Separate deploy, health-check and upgrade permissions | Included for deploy/health/approval/admin responsibilities; add-stretch and upgrade grants follow their operations |
+| 4.1.7 Production approval | Approval before production deployment | Included: native approval-to-Deploy graph; automated preflight/context binding and stronger execution-time revision revalidation follow |
+
+The full scope comprises exactly four operations: `deploy`, `add-stretch`,
+`health-check` and `upgrade`; only deploy and health-check will be exposed in the
+first delivery. Full deploy remains reconciliation of a complete target, including on an
+existing fabric; it is not an additive-only operation.
+
+AAP installation, gateway/VM provisioning and AWS provisioning remain customer
+prerequisites or separate automation. This integration will not create HA,
+implement IPsec/Direct Connect transport or add OCP-native workload networking.
+Initial qualification will use the existing WireGuard lab topology; broader
+product support depends on separately reviewed and qualified Collection behavior.
+
+Assumptions:
+
+- AAP 2.7 through a single Platform Gateway endpoint; jobs execute in ephemeral
+  OpenShift Container Group pods and reach provisioned gateways through SSH.
+- Customers own the organization, automation Project, execution group, compatible
+  EE, machine credentials and teams. Setup binds these resources rather than
+  installing AAP or enrolling execution nodes.
+- Inventory can come from user-supplied `hosts.yml`/INI with adjacent `group_vars/`
+  and `host_vars/`, an existing native inventory, or a reviewed SCM inventory source.
+  Git-managed environments use a separate reviewed inventory repository.
+- Production rolling upgrade requires independently serving, qualified redundant
+  peers. AAP orchestration cannot supply that redundancy.
 
 ## Existing repository baseline
 
-The [Collection](../../../ansible/README.md) is `network.evpn_gateway` under
-[`ansible/`](../../../ansible/). Its existing entry points and roles provide the
-following reusable behavior:
-
-| Existing on main | Behavior and reuse boundary |
+| Existing content | Behavior relevant to AAP |
 | --- | --- |
-| [`ansible/playbooks/deploy.yml`](../../../ansible/playbooks/deploy.yml) | Configures the cloud relay, workload VTEP and on-prem appliance, applies monitoring, waits for convergence and runs health checks |
-| [`ansible/playbooks/health-check.yml`](../../../ansible/playbooks/health-check.yml) | Runs the existing `evpn_health_check` role with privilege escalation |
-| [`evpn_cloud_infra`](../../../ansible/roles/evpn_cloud_infra/) | WireGuard server and FRR relay, including local controller key generation/cache and relay interface cleanup |
-| [`evpn_onprem_appliance`](../../../ansible/roles/evpn_onprem_appliance/) | WireGuard client, FRR VTEP and nmstate reconciliation of owned VLAN/VXLAN/trunk networking |
-| [`evpn_cloud_workload`](../../../ansible/roles/evpn_cloud_workload/) | Standalone workload VTEP for lab/dev/test |
-| [`evpn_monitoring`](../../../ansible/roles/evpn_monitoring/) | Existing exporter configuration |
-| [`evpn_aws_infra`](../../../ansible/roles/evpn_aws_infra/) | AWS provisioning |
+| [Collection metadata](../ansible/galaxy.yml) | `network.evpn_gateway` version `0.1.0`; `extensions/` and lab inventory are excluded from builds |
+| [Deploy](../ansible/playbooks/deploy.yml) | Validates both gateway roles, configures relay and appliance, waits for convergence and runs canonical health |
+| [Input validation](../ansible/playbooks/validate_inputs.yml) | Controller-side role validation before gateway mutation |
+| [Health-check](../ansible/playbooks/health-check.yml) | Invokes `evpn_health_check` against relay and appliance groups |
+| [On-prem argument specifications](../ansible/roles/evpn_onprem_appliance/meta/argument_specs.yml) | Defines nested stretch, BGP, tunnel and management inputs |
+| [WireGuard keys](../ansible/roles/evpn_cloud_infra/tasks/wireguard_keys.yml) | Generates keypairs with controller-side `wg` and loads a persistent local `.wg-keys/keys.yml` cache |
+| [Workload discovery](../ansible/roles/evpn_cloud_infra/tasks/discover_peers.yml) | Queries frr-k8s pods only when `cloud_workload` membership is absent |
+| [Network reconciliation](../ansible/roles/evpn_onprem_appliance/tasks/nm_networking.yml) | Reconciles complete state and prunes omitted `ega-*` owned profiles |
 
-### Product inputs and reconciliation
+Deploy and health-check can reuse those existing entrypoints. Add-stretch needs
+new preservation validation and additive-safe reconciliation around the existing
+networking tasks; selecting only a subset of tasks is insufficient to guarantee
+preservation. Upgrade depends on Collection lifecycle work tracked by
+[CORENET-7510 / PR #62](https://github.com/openshift/evpn-gateway-appliance/pull/62).
+Integration will target its final reviewed and merged interface, without pinning
+the AAP design to an open PR head or draft variable names.
 
-The [existing shared variables](../../../ansible/inventory/group_vars/all.yml) and role
-argument specifications define the product model:
+## Architecture and responsibility
 
-| Existing input | Contract to preserve |
+```text
+Reviewed Collection source -> CI -> versioned Collection artifact -> approved Hub
+                                                        |
+                                   administrator installs and runs AAP setup
+                                                        |
+                                                  Platform Gateway
+                                                        |
+                         native Projects, inventory, templates, workflow and RBAC
+                                                        |
+                                  launch -> native approval -> Deploy adapter
+                                                        |
+                                     customer EE in an execution pod
+                                                        |
+                              Collection lifecycle -> provisioned gateways
+```
+
+Standalone/scheduled Health-Check will invoke its adapter without approval.
+A separate preflight/artifact-producing job and exact approved-context checks
+are follow-up extensions, not prerequisites for creating the first native graph.
+
+| Layer | Responsibility |
 | --- | --- |
-| `stretches` | Complete list of `vlan`, `name`, `subnet`, `onprem_gateway` and `cloud_gateway` definitions |
-| `bgp` | `onprem_asn`, `infra_asn`, `workload_asn` and optional `max_prefix` |
-| `tunnel` | Transport type, endpoint addresses, port, `network_cidr` and `mtu_mode` |
-| Host/fabric inputs | `infra_relay_host`, `workload_vtep_host`, host `private_ip`, on-prem `trunk_interface` and `frr_image` |
+| Collection roles/playbooks | Product schema, topology checks, networking, additive preservation, observations, health, bootc lifecycle and recovery |
+| Published `aap/` administration | Reconcile native AAP resources and bind consumer-owned prerequisites; translate surveys through thin adapters |
+| Inventory source | Persistent environment membership, management endpoints and nonsecret desired configuration; reviewed Git is authoritative in Git-managed environments |
+| Native AAP | SCM/inventory synchronization, workflow execution, approval decisions, RBAC, schedules, webhook receiving, credentials and execution scheduling |
+| Customer EE and execution infrastructure | Qualified Collection/dependency versions, registry access, execution capacity and network access |
+| Native credentials / durable key storage | Customer credentials provide SSH/discovery/API access; initial WireGuard persistence uses a Kubernetes Secret. Native AAP key-credential injection is a proposed alternative below |
 
-VNI is derived as `10000 + vlan`. AAP will not introduce an arbitrary VNI survey
-field or another product configuration schema.
-
-The [on-prem networking tasks](../../../ansible/roles/evpn_onprem_appliance/tasks/nm_networking.yml)
-reconcile complete desired state and remove omitted `ega-*` profiles. Relay tasks
-also clean up interfaces, and normal deployment rewrites shared service settings.
-Passing only a new VLAN to those roles is therefore not a safe additive operation.
-The nmstate apply path reports changes even on some converged executions.
-
-The lab transport is WireGuard. Peer references identify a single relay and
-workload VTEP, with one host per product group in the sample inventory.
-
-### Dependencies and tests
-
-[`ansible/galaxy.yml`](../../../ansible/galaxy.yml) declares `containers.podman`,
-`ansible.posix`, `amazon.aws` and `ansible.utils`. Existing control-side metadata
-declares `boto3`, `botocore`, `netaddr` and `wireguard-tools`.
-
-The [emulated fabric and Molecule lanes](../../../test/e2e/README.md) exercise product
-roles using rootful targets. The existing test EE definition at
-[`test/e2e/ee/execution-environment.yml`](../../../test/e2e/ee/execution-environment.yml)
-includes the separate test companion Collection and provides a dependency
-integration pattern. Repository source checks are defined in
-[`rules.mk`](../../../rules.mk).
-
-## Scope and assumptions
-
-The feature will expose exactly four operations:
-
-| Operation | Existing behavior to reuse | New work required |
-| --- | --- | --- |
-| `deploy` | Collection deployment orchestration and roles | AAP binding, normalization, validation, credentials and reviewed execution |
-| `add-stretch` | Networking roles and stretch schema | Complete additive target construction, live-state preflight and preservation safeguards |
-| `health-check` | Canonical playbook and health role | AAP binding/scheduling, no-change verification and useful failure classification |
-| `upgrade` | Collection bootc lifecycle supplied as a separate dependency | AAP release/source selection, peer binding, approval integration and qualification |
-
-`reconfigure`, `undeploy` and AWS infrastructure provisioning are out of scope.
-Deploy will configure already provisioned hosts, with AWS provisioning remaining
-in the separate Collection operation.
-
-IPsec, Direct Connect, HA creation and OCP-native workload deployment are out
-of scope. Transport values in metadata are not evidence of support. The initial
-adapter will require `evpn_aap_environment: lab`, and product guards will remain
-until the corresponding capabilities are qualified.
-
-The design assumes:
-
-- AAP 2.7 is the target platform.
-- Environment desired state is maintained in a separate, reviewed Git repository.
-- Initial deploy, add-stretch and health-check operations use the existing
-  WireGuard lab topology, with distinct SSH-managed hosts in the three product groups.
-- Regular AAP instance-group execution capacity is available.
-- Production upgrade depends on independently qualified redundant peers.
-- Upgrade integration depends on a reviewed Collection release containing the
-  separate upgrade work, rather than another AAP-owned product role.
-
-## Architecture and AAP design
-
-| Layer | Intended responsibility |
-| --- | --- |
-| Existing Collection | Product networking, appliance/cloud configuration, monitoring and health. Bootc upgrade will be reused from the separate Collection dependency |
-| AAP orchestration | Resources, surveys, normalization, workflows, approval, RBAC, GitOps validation and release binding |
-| Separate inventory Git | Reviewed environment membership and complete nonsecret desired configuration |
-| AAP/external credentials | Administration, SSH, stable WireGuard identity, Git and registry access |
-
-Operator launches and inventory webhooks will enter AAP. Adapters will
-validate their context and invoke canonical Collection operations from the EE.
-FRR, WireGuard and networking tasks will remain in Collection roles.
+The AAP layer will not implement a Git client, inventory parser, approval engine,
+event dispatcher, scheduler, lock service or persistent desired-state database.
+Custom validation will be limited to survey translation, target scope and exact
+execution-context checks that native AAP does not establish by itself.
 
 ### Proposed repository changes
 
-These new paths define ownership boundaries. Helper files may be consolidated
-where that simplifies the structure without changing those boundaries.
+The paths below define intended ownership. Helpers may be consolidated when that
+keeps the same boundaries with less structure. These are future design paths,
+not an assertion that the baseline contains them.
 
-| Proposed path | Intended responsibility |
+| Proposed path / existing area | Intended content |
 | --- | --- |
-| `aap/configure.yml` | AAP administration entry point |
-| `aap/config/templates.yml` | Operation bindings and permitted surveys |
-| `aap/tasks/resources.yml` | Shared Projects, inventory/source, EE and instance group |
-| `aap/tasks/job-template.yml` | Fixed Job Template settings and credential references |
-| `aap/tasks/workflows.yml`, `aap/tasks/rbac.yml` | Native approval workflow graph and least-privilege grants |
-| `aap/tasks/gitops.yml` | Repository/ref policy and required GitOps configuration |
-| `aap/tasks/observe.yml` | Nonsecret owned-state observations for revalidation |
-| `aap/inputs.py`, `aap/inventory.py` | Schema normalization, static Git inventory and additive transition validation |
-| `aap/governance.py` | Reviewed request/revision binding and approval-context checks |
-| `aap/release.py` | Collection/EE release metadata generation and verification |
-| `aap/playbooks/validate.yml` | Input and release preflight |
-| `aap/playbooks/preflight.yml`, `aap/playbooks/approval.yml` | Context preparation and execution-time revalidation |
-| `aap/playbooks/deploy.yml` | Deploy/add-stretch adapter around canonical deployment |
-| `aap/playbooks/health-check.yml` | Adapter to the canonical health playbook, without a filename alias |
-| `aap/playbooks/upgrade.yml` | Catalog selection and Collection upgrade invocation |
-| `aap/requirements.yml`, `aap/examples/lab.yml` | Administration dependencies and nonsecret configuration example |
-| `aap/ee/execution-environment.yml`, `aap/ee/build.sh` | Runtime EE definition and reviewed build |
-| `aap/README.md` | Setup and operation instructions to accompany executable code |
-| `test/aap/` | Adapter/configuration tests and opt-in real AAP acceptance |
+| `ansible/aap/configure.yml` | Administrator entrypoint for validating prerequisites and reconciling native AAP objects |
+| `ansible/aap/requirements.yml` | Separate administration dependencies: `ansible.platform` and `ansible.controller` |
+| `ansible/aap/vars/user_inputs.yml` | Nonsecret references to customer resources and environment inputs |
+| `ansible/aap/vars/lifecycle.yml` | Initial Deploy/Health-Check definitions, fixed managed-object names, surveys, workflow graph and role assignments; future operations extend these data |
+| `ansible/aap/tasks/` | Small native-resource configuration includes where they improve readability |
+| `ansible/aap/playbooks/` | Thin operation/scope adapters; no duplicate product networking or bootc implementation |
+| `ansible/aap/README.md` | Consumer prerequisites, setup, launch, EE/secret contracts and troubleshooting |
+| `ansible/roles/` and `ansible/playbooks/` | Initially add Secret-backed WireGuard persistence while preserving local-file behavior; supplied-key alternatives, additive safeguards, observations and bootc integration follow as needed |
+| `test/cac/` | Offline AAP resource, survey, scope and governance tests; excluded from the Collection artifact |
 
-Deployment roles will gain additive preflights and preservation controls.
-WireGuard key tasks will accept injected identity while preserving direct
-Collection usage. The canonical health playbook/role will gain result
-classification to distinguish unhealthy state from query/execution failure.
+Place supported AAP content under `ansible/aap/`, inside the Collection root.
+Keep lab and Molecule content under excluded `extensions/`. Administration
+Collections will not become runtime dependencies in `galaxy.yml` merely because
+their requirements file ships in the same artifact.
 
-### Resources and inputs
+### Resources and consumer contract
 
-Administration will use the platform gateway, preferring `ansible.platform` for
-platform identity/RBAC and `ansible.controller` for execution resources where
-required. Exact Collection versions and API parameters will require
-target-platform validation. Competing interfaces will not manage the same resource.
+Setup will run from an administrator workstation/runner with Gateway API access.
+`ansible.platform` will manage Gateway identity/role assignments, while
+`ansible.controller` will manage execution resources through `/api/controller/v2/`
+on the same origin. Administration requirements will declare platform `>=2.7.0`
+and controller `>=4.8.0`; qualify the installed module schemas rather than assuming
+every newer version is compatible.
+Authentication and trusted CA configuration remain outside tracked inputs.
 
-| Planned resource | Design requirement |
+| Resource | Provisioning behavior |
 | --- | --- |
-| Organization and teams | Reference existing identities, without creating unnecessary organizations/users/teams |
-| Automation Project | Reviewed automation Git commit, overrides and update-on-launch disabled |
-| Inventory Project/source | Separate reviewed target-binding commit and inventory path, explicit synchronization |
-| Execution Environment | Immutable image binding, name `<inventory>_ee` |
-| Instance group | Dedicated environment capacity with `max_concurrent_jobs: 1` |
-| Credentials/types | Reference existing credentials, define stable WireGuard and private runtime Git types where needed |
-| Job Templates/surveys | Four operation bindings, fixed inventory/EE/credentials and allowlisted input |
-| Workflow Templates | Private preflight, native approval and guarded execution for mutations |
-| Health schedule | Explicit environment-owned recurrence and enable policy |
-| Webhook | Native inventory-repository push trigger on deploy workflow when GitOps is enabled |
+| Organization, automation Project, EE, execution group, teams and credentials | Resolve existing customer references; reject missing or ambiguous objects |
+| Imported local inventory | Optionally create native inventory/group/host records from Ansible's static-inventory export |
+| Existing or SCM inventory | Bind the native resource; validate source/snapshot metadata when Git-managed |
+| Job Templates | Create Deploy and Health-Check together with delivered, synchronized adapters and fixed resource bindings |
+| Workflow Templates / approval nodes | Create one Deploy approval-to-operation graph; no direct webhook on raw mutation templates |
+| Health schedule | Default to every five minutes; allow administrator cadence override and explicit disable/removal |
+| RBAC | Reconcile explicit assignments on managed resources and review conflicting/inherited permissions |
 
-Shared initialization will default to no enabled operations and will create no
-templates referencing future playbooks. Reapplication must converge resource
-definitions, with explicit synchronization jobs assessed separately.
-Enabling GitOps will require the deploy webhook to be configured.
+Names of objects created by setup will be fixed by the integration; references
+to customer-owned prerequisites and inventory host names remain configurable.
+Initialization will ship with both operation adapters; there is no standalone
+zero-operation mode or general enable/disable selector in this delivery.
+The fixed objects will be `EVPN Gateway - Deploy`, `EVPN Gateway - Health-Check`,
+`EVPN Gateway - Deploy Workflow` and `EVPN Gateway - Scheduled Health-Check`.
+Local-file import will use `EVPN Gateway - Inventory`; existing/SCM modes will
+bind the supplied inventory reference.
 
-Survey adapter variables will normalize into the existing product model.
-Deploy survey values will confirm reviewed stretches, ASNs and transport.
-Add-stretch will accept the requested stretch and combine it with authoritative
-existing configuration. Upgrade will select an administrator-reviewed release name,
-including its immutable image identity and permitted release-source binding.
-Health will not accept configuration overrides.
+An empty `aap_healthcheck_rrule` will remove the managed schedule, while an empty
+`aap_webhook_service` will disable managed receivers. Superseded fixed Deploy
+workflows will be retired after the replacement and grants are configured.
+General cleanup of arbitrarily disabled future operations remains follow-up work;
+it must not interrupt active jobs or delete customer prerequisites.
 
-The static-inventory adapter will accept ordinary YAML rooted at `all` and
-adjacent `group_vars/<group>.yml` and `host_vars/<host>.yml` in the separate
-inventory repository. It will reject duplicate keys, executable templates,
-plugins, secret variables and unsupported inputs. An explicit allowlist will
-keep connection settings separate from product values.
+Validate prerequisite references first, then import/bind inventory, reconcile Job
+Templates, schedules, workflow shells, nodes and role assignments. Instantiate
+workflow nodes before linking edges. Approval-node creation and graph association
+updates will use separate module calls where required by the installed schema.
+Reapplication must converge; graph updates require a quiescent launch window
+because multi-call reconciliation is not atomic. The initial activity gate will
+reject setup while managed current/legacy workflows or operation jobs are active;
+it does not replace coordinating other launchers during configuration.
 
-Role defaults will remain fallbacks. Reviewed Git product state will supersede
-stale AAP inventory-variable copies. Survey requests will remain subject to the
-environment's desired-state review and persistence policy. Arbitrary extra
-variables, inventory/SCM/credential overrides, limits and tag-based validation
-bypasses will not be available to ordinary operators.
+Static inventory import will use native `ansible-inventory` handling of supported
+YAML/INI and adjacent variable directories, not a second inventory model. Preserve
+group hierarchy and variable precedence, reject parse failures/empty target sets,
+and do not evaluate literal user values as templates during API import. Secrets
+belong in credentials; encrypted or unsupported input requires an explicit,
+documented import path. Omitted existing inventory objects will not be silently
+pruned by an additive import.
+
+Job Templates will bind Project, inventory, EE, credentials and qualified execution
+group. Protect reserved variables from extra-var collisions; disable ordinary
+launch overrides for those bindings, SCM revision, tags, slices and host limits.
+Validate delivered adapter paths against the synchronized Project revision, not
+only the administrator's local checkout. Canonical short-role resolution must be
+qualified with the installed Collection and the Project layout.
 
 ## Operation design
 
 ### Deploy
 
-The deploy adapter will reuse the existing deployment playbook and
-roles. It will normalize the complete reviewed inventory, validate VLANs,
-addresses/CIDRs, ASN types/ranges, uniqueness, transport and target membership
-before mutation, and bind execution to approved context.
+The adapter will invoke the existing complete-deploy playbook, retaining its
+Collection validation and post-deploy health boundary. It will not provision AWS
+or gateway hosts. Full deploy can modify existing configuration and remove omitted
+owned networking resources; the survey must clearly request complete desired state.
 
-Stable WireGuard identity will come from AAP Credentials. The existing
-`wg_server_private`, `wg_server_public`, `wg_client_private` and
-`wg_client_public` values will be injected as complete validated pairs.
-The key-task extension will bypass local generation/cache only when a
-complete identity is supplied. Partial/inconsistent identities must fail.
-Direct Collection callers without injected identity will retain existing
-behavior. Ephemeral EE storage must never determine production network identity.
+| Survey input | Collection mapping and validation |
+| --- | --- |
+| Complete stretch list | Decode a structured JSON answer into `stretches[]`: `vlan`, `name`, `subnet`, `onprem_gateway`, optional `cloud_gateway` |
+| On-prem, relay and workload ASNs | Map integers to `bgp.onprem_asn`, `bgp.infra_asn`, `bgp.workload_asn`; range 1–4294967295 and distinct eBGP ASNs |
+| Maximum prefixes | Map to `bgp.max_prefix`; validate the Collection's supported bounds |
+| Transport and tunnel inputs | Map to `tunnel.type`, `mtu_mode`, `onprem_ip`, `cloud_ip`, `network_cidr`, `port`; initially offer only qualified WireGuard |
 
-After approval revalidation, the adapter will invoke canonical deployment.
-The existing convergence/health work will be retained, and the workflow will
-include explicit post-deploy health validation. Repeated execution must preserve
-identity and avoid unintended changes, while allowing for existing nmstate
-change reporting and service restarts.
+The baseline derives VNI as `10000 + vlan`; the on-prem validator permits VLANs
+2–4094. Survey values will be required user answers, not topology defaults hidden
+in the setup variables. Native survey types/ranges provide basic checks; semantic
+validation remains in the Collection rather than a second AAP product schema.
+
+Before mutation, the complete surveyed target must be persisted/reviewed through
+the selected authoritative inventory process. Reject mismatches with the approved
+persistent target; otherwise scheduled health would inspect different configuration.
+For Git-managed environments this means a reviewed inventory revision. Local-file
+users may update/import their own reviewed files instead of maintaining Git.
+
+The initial workflow will be native approval followed by the Deploy adapter.
+After approval, that adapter will validate target scope, required survey answers
+and agreement with saved inventory, then invoke canonical deploy and its input
+validation/post-health. It will not create separate preflight or post-health
+workflow nodes. An unconfigured Day-1 fabric must not be blocked by a full-fabric
+pre-health check that assumes deployment already exists.
+
+Stronger read-only runtime/context preflight before approval and exact revision/
+context revalidation inside the serialized mutation job remain follow-up
+requirements; the initial survey/inventory comparison is not equivalent to them.
+
+A second click creates a separate approval request, not permission to overlap
+mutation. Initially, operators must cancel duplicates and freeze Project,
+inventory, EE, credential and workflow changes while requests are pending;
+cancel/reapprove after a change. Automated queued-context rejection follows with
+the stronger governance checks. Repeated deploy can reconcile the same target,
+but the baseline's changing-task recap is not a guarantee of zero interruption.
 
 ### Add-stretch
 
-Add-stretch will reuse the existing networking roles with safeguards that make a
-day-2 addition strictly additive. Because those roles reconcile complete desired
-state, the adapter must combine authoritative existing configuration with the
-requested addition before invoking the Collection.
+This operation belongs to a later delivery and will not alias full deploy.
 
-The operation will:
+The operator requests one addition to the current authoritative environment.
+The adapter will supply existing desired state and the requested addition to
+reusable Collection validation; existing networking tasks will receive a complete
+target only after additive safety is established.
 
-1. Load the complete existing desired stretch configuration for the environment.
-2. Validate the survey's requested VLAN, name, subnet and gateway addressing
-   against the existing definitions and reject conflicts.
-3. Construct a complete target containing every existing stretch plus the
-   requested addition.
-4. Verify that existing stretch definitions, inventory membership, management
-   targets and unrelated service settings remain unchanged.
-5. Validate live owned state before writes, including FRR, WireGuard, owned
-   network profiles, trunk/gateway addressing and interface ownership. Reject
-   unexplained drift and resource collisions that make reconciliation unsafe.
-6. After approval revalidation, apply the complete target through the existing
-   roles with additive preservation enabled. Disable destructive pruning/relay
-   cleanup and preserve unrelated monitoring and shared FRR settings.
-7. Run post-change health validation.
+1. Load the complete reviewed existing configuration and validate survey inputs
+   for VLAN, name, subnet and gateway conflicts.
+2. Construct all existing stretches plus the addition; preserve existing stretch
+   definitions, shared settings, inventory membership and management targets.
+3. Reject removal/modification of existing stretches, conflicting owned resources
+   and unexplained relevant live drift using Collection read-only observations.
+4. Invoke complete-state networking reconciliation with Collection preservation
+   safeguards; omission must not trigger unrelated resource pruning.
+5. Run canonical post-change health.
 
-If existing desired state contains VLANs 100 and 200, adding VLAN 300 must produce
-a complete target containing 100, 200 and 300. VLAN 300 alone must never be passed
-as the full desired state. Changes to existing definitions or conflicting VLANs,
-names, subnets, gateways or owned resources must fail. An identical requested
-stretch may be treated idempotently, subject to live-state validation.
+For example, adding VLAN 300 to VLANs 100 and 200 produces a complete target of
+100, 200 and 300. Passing VLAN 300 alone to full deploy is unsafe. Survey/API
+inputs will not require manual baseline/target SHA selection or ancestry checks.
 
-For Git-managed environments, inventory integration will supply authoritative
-snapshots. GitOps and approval controls will govern their selection, persistence
-and execution binding.
-
-A failed rollout may leave runtime partially reconciled. Retry must reload
-authoritative desired state, revalidate the requested addition, reconstruct the
-complete target and inspect live owned resources before mutation. Destructive or
-unexplained drift must fail rather than being adopted. Rerunning the original
-survey against stale state is unsafe. Atomic rollback and zero traffic
-interruption are not guaranteed.
+The existing-state baseline must be reviewed desired configuration, not live drift
+or a synthetic state obtained by deleting the requested VLAN from a target. Git
+history or a reviewed snapshot may provide evidence internally. A rollout can
+partially reconcile runtime: retry must reload authoritative state, inspect owned
+resources, re-prove preservation and rebuild the complete target before mutation.
+Atomic rollback and zero traffic interruption are not guaranteed.
 
 ### Health-check
 
-The health adapter will invoke the existing canonical playbook/role,
-bind the reviewed inventory and use Machine credentials with necessary become
-privileges. Operationally read-only commands such as `podman exec` and `wg show`
-can require privilege escalation. No duplicate underscore playbook alias or
-remediation role will be added.
-
-Successful execution must aim for `changed=0`. Health results will make
-validation failures distinguishable from failed commands, parsing and unreachable
-targets, with failures propagated to AAP.
-
-Scheduling will use an explicit environment recurrence, not a hard-coded cadence.
-Lab scheduling may be optional. Production operation configuration will require
-scheduled health according to policy.
+Use the canonical Collection health operation. The adapter will validate a
+nonempty, unambiguous target inventory, invoke health and preserve failures as
+failed AAP jobs. Health will remain read-only and will not initialize keys or run
+deploy to repair missing configuration. Scheduling and health-only launch access
+will use native AAP resources; no mutation approval is required.
+Initial scheduling will default to every five minutes through
+`aap_healthcheck_interval_minutes`, with `aap_healthcheck_rrule` for a custom rule
+or explicit removal. Configuration-only tests and undeployed hosts must use an
+empty rule to prevent unintended health launches.
 
 ### Upgrade
 
-`upgrade` will update the EVPN Gateway/appliance operating-system image and
-bundled appliance software through bootc. Independent updates to AAP, the EE,
-the Collection package, the FRR container image or individual RPMs are outside this
-operation. Workload and OCP nodes are not targets.
+`upgrade` means gateway/appliance OS image and bundled appliance software upgrade
+through bootc. It does not independently upgrade AAP, its EE, the Collection
+package, the FRR image, arbitrary RPMs or workload/OCP nodes.
 
-Upgrade depends on Collection bootc lifecycle functionality tracked by
-[CORENET-7510 / PR #62](https://github.com/openshift/evpn-gateway-appliance/pull/62).
-The upgrade delivery phase will integrate against the final reviewed and merged
-Collection interface rather than duplicate its lifecycle logic in AAP.
-Collection documentation will define source preparation, boot transactions
-and recovery procedures.
-
-| Layer | Responsibilities |
+| AAP responsibility | Collection responsibility |
 | --- | --- |
-| AAP | Approved release selection, credential/reference and environment/target binding, approval, context/revision revalidation, RBAC, serialization and execution/release audit context |
-| Collection | Bootc preflight, image validation/preparation/staging, peer-health gating, serial activation, reboot/reconnect, booted-image verification, post-health, failure-stop and guarded recovery |
+| Approved immutable appliance release selection, source/credential references, environment/targets, approval, revision revalidation, RBAC, serialization and traceability | Bootc preflight, image validation/preparation, peer-health gating, serial activation, reboot/reconnect, expected-image verification, post-health, failure-stop and guarded recovery |
 
-Before approval, AAP must use documented read-only observations/health checks.
-It must not invoke a mutating upgrade playbook to inspect state. If the
-Collection has no read-only preflight interface, use those external read-only
-checks or add a reviewed interface in the Collection. Unsupported variables
-must not be used to assume a mutating call has become read-only.
+The adapter will consume the final merged interface tracked by CORENET-7510 /
+PR #62. Select releases from an administrator-controlled catalog or equivalent
+reviewed binding, preferably by digest. Operators will not supply arbitrary image
+references, mutable tags, local paths or batch sizes. Qualify supported registry
+and/or local-source modes against that final interface; content must be accessible
+and validated before activation, without AAP implementing distribution internals.
 
-| Required Collection input | AAP responsibility |
-| --- | --- |
-| Qualified target set | Bind reviewed on-prem appliance/infrastructure gateway peers, preserving fabric membership and management identity |
-| Approved appliance release | Select an administrator-controlled catalog entry or equivalent reviewed binding to a digest-pinned immutable image |
-| Approved image source | Bind a source supported and qualified by the merged Collection interface |
-| Optional local release source | Provide approved content only where the final Collection interface supports and qualifies local distribution |
+1. AAP resolves the approved release, qualified peers and governance context.
+2. Before approval, use only reviewed read-only checks; do not invoke a mutating
+   upgrade playbook as an inspection mechanism or invent a preflight variable.
+3. After approval and revalidation, the Collection performs preflight, verifies
+   current/peer health and prepares the approved image.
+4. Activate one peer at a time. Require reconnect, expected booted-image identity,
+   post-health and a healthy independently serving peer before progression.
+5. Stop later-peer activation on failure. Where safe and supported, recover the
+   failed member to its previously verified image, verify it and fail the run.
 
-Ordinary operators must not supply arbitrary image names, mutable tags, registry
-or local paths, or batch sizes. Source handling may use registry or approved local
-content, but the release must be available to the execution path and validated
-before activation. Enable only source modes qualified with the merged interface,
-and record the selected release/source in approval and audit context.
-
-Targets must be qualified redundant peers. Upgrade validation will accommodate
-their reviewed inventory rather than impose the three-host deploy topology.
-
-The upgrade will follow this safety sequence:
-
-1. AAP will validate the approved release, target set and governance context,
-   obtain approval and revalidate the execution context.
-2. After approval, the Collection will perform upgrade preflight and verify
-   current and serving-peer health.
-3. The Collection will validate the approved image's identity, compatibility
-   and trust, then prepare it before activation.
-4. Peers will be upgraded serially, with serving-peer health checked before
-   each activation and health validation after each reboot.
-5. Each upgraded member must reconnect, boot the expected image and pass
-   post-upgrade health before progression.
-6. Failure must stop later-peer activation and enter the recovery contract below.
-
-If a member becomes unhealthy after reboot, the Collection will attempt guarded
-recovery where the previous verified image is safely recoverable. It must verify
-the recovered image and host health, fail the overall upgrade transaction and
-stop later peers even when recovery succeeds. Earlier successfully upgraded
-members need not be rolled back as a fleet.
-
-Uncertain or unrecoverable state requires operator/console recovery before
-another attempt. Management SSH/become must survive loss of the EVPN path, with
-console access available. Retry must inspect actual image/recovery state and
-peer health, then obtain fresh approval if the execution context has changed.
-
-Execution and recovery must retain nonsecret evidence identifying the run,
-approved release/source, previous and candidate images, and observed outcome.
-Retain relevant configuration-integrity fingerprints where the Collection
-provides them. AAP artifacts and Collection recovery data must exclude private
-keys, registry credentials, configuration contents and secret tokens.
-
-Production upgrade requires real bootc VM qualification with independently
-serving redundant peers. The ordinary nonredundant lab cannot prove rolling
-availability; see [Testing and qualification](#testing-and-qualification).
-If a required safety property is missing, production upgrade remains unqualified
-rather than gaining a second AAP lifecycle/recovery implementation.
+Uncertain or unrecoverable state requires operator/console recovery before retry.
+A later failure does not imply fleet-wide automatic rollback of successful peers.
+AAP will not compensate for missing Collection safety with another upgrade role;
+required safety gaps leave production upgrade unqualified. Nonsecret run/release,
+previous/candidate image and recovery-outcome evidence must survive; private keys,
+registry credentials, tokens and configuration contents must not enter artifacts.
+Production activation requires the real bootc VM and redundancy evidence under
+[Testing and qualification](#testing-and-qualification).
 
 ## GitOps, approval and authorization
 
-The automation repository will contain Collection source, adapters and AAP
-configuration. For a Git-managed environment, reviewed inventory Git is
-authoritative for persistent desired state. The inventory repository owner must
-protect the configuration branch and require review before merge.
-
-Additive safety and revision safety will have separate responsibilities:
-
-| Concern | Design responsibility |
-| --- | --- |
-| Preserve existing stretches | Add-stretch preservation logic |
-| Detect conflicting VLANs, subnets, gateways and names | Add-stretch validation |
-| Construct complete desired state | Add-stretch adapter |
-| Detect unsafe live drift and resource collisions | Add-stretch live-state validation |
-| Resolve authoritative desired state | Inventory/Git integration |
-| Bind execution to reviewed state | GitOps/governance |
-| Detect branch advancement | GitOps revalidation |
-| Invalidate changed approval context | Approval/governance |
-| Prevent concurrent host mutation | AAP serialization |
+For a Git-managed environment, reviewed inventory Git is authoritative for
+persistent desired state. AAP will consume native Project/inventory-source
+snapshots; it will not leave long-lived survey-only configuration on gateways.
+For local imports, use the reviewed imported inventory snapshot and its identity;
+Git-only webhook behavior applies only to Git-managed environments.
 
 ### Revision and approval binding
 
-A survey will express the requested addition, not authorize runtime-only desired
-state. The adapter may prepare a complete candidate from that request. In a
-Git-managed environment, the normal repository review process must record the
-complete intended target before host mutation. Once it is published, the
-integration will reload the reviewed state, validate that it records the intended
-target and obtain execution approval for that context.
+The first delivery will validate the expected automation Project SHA, successful
+sync, branch-override/update-on-launch restrictions and, in SCM inventory mode,
+the expected inventory synchronization revision during setup. Branches such as
+`main` remain valid selectors; the resolved commit is compared separately.
+It will not create runtime context hashes or prove snapshot immutability across
+approval/queued execution. Until the checks below are delivered and qualified,
+freeze relevant configuration while requests are pending and cancel/reapprove
+after changes. The following table defines the stronger follow-up contract.
 
-An addition already recorded identically in the reviewed target may be confirmed
-and reconciled idempotently. AAP will not apply an unrecorded addition and rely on
-a later Git write-back. Where a repository review provides old/new revisions,
-the integration may compare them internally for additive validation and audit.
-Manual baseline/target commit selection will not be required by the survey/API.
-
-| Planned identity binding | Required check |
+| Bound identity | Purpose |
 | --- | --- |
-| Automation Project revision | Exact reviewed SHA, checked against the running Project metadata |
-| Inventory target binding | Pinned initialization revision defining membership and management targets |
-| Inventory/desired-state revision | Exact reviewed configuration snapshot from the protected inventory branch |
-| Environment and targets | Bound environment identity, membership and management systems |
-| Operation input and complete target | Normalized requested addition or other permitted input, plus the full target or its identity/hash |
-| Release and live-state identities | Collection/EE release identity and relevant owned-state observations |
+| Automation revision | Exact reviewed adapters and automation content |
+| Inventory revision/snapshot | Authoritative desired state and membership |
+| Environment and management targets | Prevent substitution or expansion of execution scope |
+| Normalized operation input and complete target identity | Tie approval to the actual requested change |
+| Runtime Collection/EE identity | Identify the automation runtime independently of the appliance release |
+| Appliance release/source, for upgrade | Bind the OS image selection without overwriting runtime provenance |
+| Relevant live observations | Detect drift that invalidates execution safety |
+| Workflow identity and approval lifetime | Reject unrelated, replayed or expired contexts |
 
-Runtime Git fetch will load configuration separately from the pinned AAP inventory
-source. Management-target changes will require reviewed inventory reinitialization.
-Temporary checkouts will be discarded after validation. AAP will use normal Git
-review and snapshot resolution, without an automatic merge engine, persistent
-desired-state cache or distributed transaction service.
+Each mutating operation will resolve and validate that context, publish nonsecret
+approval evidence, pass through native approval, then re-observe/revalidate inside
+the serialized mutation job immediately before writes. Hash deterministic,
+normalized context; do not persist private keys or raw secret-bearing inventory.
+Native workflow artifacts may carry evidence only after their precedence and
+propagation are qualified; arbitrary launch extra-vars cannot supply approval.
 
-The inventory repository's native GitHub/GitLab push webhook will target the
-deploy workflow only. AAP will be responsible for signature/secret verification,
-and the adapter will validate controller-authenticated event metadata, repository,
-allowed ref and exact commit against the protected branch head. Automatic
-diff-based dispatch to add-stretch or upgrade is out of scope.
+If webhook revision B is validated and the authoritative branch advances to C
+before execution, approval for B must not deploy C. Prefer rejecting stale
+requests and requiring fresh validation/approval. Do not silently substitute HEAD;
+validate native SCM/inventory synchronized metadata and snapshot behavior on AAP
+2.7. Independently changing Project/JT configuration, target scope or relevant
+credential identity also invalidates materially changed approved context.
 
-When an inventory change is intended for controlled add-stretch, the environment
-must prevent the deploy webhook from independently applying that revision as a
-full deploy. A reviewed repository/webhook policy or simple routing rule may
-enforce this boundary without automatic Git-diff dispatch or a custom event router.
-Execution will be event-driven, not continuous host-drift reconciliation.
-
-Each mutating operation will validate and approve a specific reviewed snapshot
-through these success-only stages, including lab qualification runs:
-
-1. Preflight will validate the request and complete target, and bind the
-   execution context defined above, including owned-state observations.
-2. Native approval will pause execution. The approver will inspect nonsecret
-   targets, normalized inputs, revisions and request identity in job artifacts.
-3. The execute job will reacquire serialized capacity, re-resolve authoritative
-   Git state and reobserve host state immediately before mutation.
-4. Revalidation must match the approved context and workflow identity within an
-   explicit approval lifetime, including queue/wait time. Changed revisions,
-   input, complete target, environment/targets, release identity or relevant
-   observations will require fresh validation/approval.
-5. Collection mutation and health gates will run only after that check succeeds,
-   using the frozen approved target rather than rereading branch-head configuration.
-
-Denial, expiry and failed preflight must have no path into mutation. Workflow
-artifacts will carry the approved context; a request hash will support
-comparison/audit, not replace AAP authorization. Health-check will remain outside
-this mutation approval flow.
-
-For deploy, a webhook identifying commit B will validate and request approval
-for B. If the branch advances to C before preflight or final execution
-revalidation, the initial policy will stop the stale request and require a fresh
-request for C. Approval for B must neither silently deploy C nor implicitly
-authorize execution of an older revision.
-
-For add-stretch, suppose a request to add VLAN 300 has a reviewed complete target
-at B1 containing VLANs 100, 200 and 300. Before execution, another reviewed commit
-advances the branch:
-
-| New authoritative state | Required handling |
+| Concurrent add-stretch change after validation | Required handling |
 | --- | --- |
-| B2 contains 100, 200 and 400 | The requested 300 has been removed from the reviewed target. Stop and resolve the conflict through review, not by silently reinserting it |
-| B2 contains 100, 200, 300 and 400, with unchanged existing definitions | Re-evaluate the independent addition, reconstruct the complete target preserving 400, repeat additive/live-state checks and obtain approval for the new context |
-| B2 changes VLAN 300's name/subnet/gateways, relevant shared settings, membership or management targets | Reject the stale request and require conflict resolution or revalidation of the affected environment binding |
+| Requested VLAN 300 is removed/changed, or a subnet/name/gateway/shared setting/target changes | Stop the stale request; reload and reject conflicts or require revalidation |
+| Reviewed change independently adds VLAN 400 | Reload the authoritative state, preserve 400, rebuild the complete target with 300 and validate it again |
+| Rebuilt target/context differs from the approved one | Require fresh approval; prior approval does not authorize the combined target |
+| Runtime partially changed after failure | Inspect live owned state and re-prove additive safety before approving a retry |
 
-An independent addition remains eligible for a fresh request rather than being
-permanently rejected. The rebuilt candidate must match the reviewed persistent
-target before mutation.
+When an inventory revision is intended for controlled add-stretch, prevent the
+normal deploy webhook from independently applying it as a full deploy. Use an
+explicit reviewed repository/webhook policy or simple routing input and validate
+it before execution; do not introduce automatic Git-diff operation dispatch.
+Validate event repository, ref, event type and revision; only supported provider
+metadata may select a snapshot. Provider callback credentials and incoming webhook
+secrets are distinct, and receiver URLs must come from the native AAP resource.
 
-AAP serialization will prevent competing host mutations, not concurrent Git
-commits. Revision revalidation is required even when host execution is serialized.
+Initial native webhook support will configure only the Deploy workflow receiver,
+its optional provider callback credential and receiver disable behavior. Every
+Deploy survey answer will still be required, with no saved topology defaults or
+inventory fallback. A webhook alone therefore cannot complete a valid deployment
+request. Automated reviewed-input delivery, event/ref validation, source-update
+coordination and stale-context rejection are needed before claiming full 4.1.5
+inventory-repository GitOps acceptance. Keep the receiver disabled unless those
+input and operating-policy requirements are addressed for the test environment.
 
 ### RBAC and serialization
 
-Existing teams will receive separate deploy, add-stretch, health, upgrade and
-approval grants. Ordinary mutation operators will execute their governed workflow,
-without raw mutating/preflight Job Template rights. Health-only users will receive
-their health execution grant. Approvers will not need template-edit privileges.
-Qualification must inspect inherited organization/team/admin permissions as well
-as direct grants.
-
-The concurrency boundary will be one environment-specific regular AAP
-instance group with `max_concurrent_jobs: 1` and template fallback disabled.
-Deploy, add-stretch, upgrade, private preflight and initially health will use it.
-Template-local concurrency settings alone will not protect different operations.
-Approval waiting will not hold a running-job slot, so revalidation is required
-when execution resumes.
-
-Different environment groups may run independently when capacity permits.
-Sharing a group will serialize its environments globally. External CLI writers
-or independently scheduled controllers cannot be protected by this boundary.
-Serialization will use AAP capacity controls without an external lock service.
-
-AAP hosting on OpenShift will require registered execution capacity compatible
-with this regular instance-group model. Provisioning container groups, pod
-specifications and execution nodes is outside that configuration. Container-group-only
-hosting will require a separate reviewed execution design and scheduler tests.
-
-## Execution environment and security contracts
-
-| Dependency/credential domain | Planned boundary |
+| Team responsibility | Native grants |
 | --- | --- |
-| AAP administration | Local administration process with platform/controller Collections and administrator credentials |
-| Runtime EE | Product Collection and required dependencies, Git/SSH tools and release-source tools required by the qualified Collection interface |
-| Test dependencies | Existing emulation framework and companion Collection, excluded from the production runtime EE |
-| Managed-host tools | Gateway lifecycle tools, including `bootc`, remain on managed hosts. Release preparation may also require runtime-side tools according to the final Collection interface |
-| Operator/approver | Separate AAP identities and least-privilege grants |
-| Machine/SSH | Host access/become, with verified host trust |
-| SCM/runtime Git | Separate Project sync and runtime read-only inventory credentials where needed |
-| WireGuard | Stable complete key pairs, never regenerated from ephemeral EE storage |
-| Registry/release content | EE pulls, approved appliance release availability, and separate managed-host registry authentication/policy |
+| Deploy operators | Launch governed Deploy workflow; no raw mutating JT Execute |
+| Add-stretch operators | Launch governed Add-stretch workflow when delivered |
+| Health operators | Execute read-only Health-Check JT |
+| Upgrade operators | Launch governed Upgrade workflow when delivered |
+| Approvers | Approve the relevant workflow gates; separate from ordinary operator duties |
+| Platform administrators | Administer managed objects and customer-owned prerequisite bindings |
 
-Secrets will stay outside Git and surveys. Administration tokens will not be
-injected into ordinary gateway jobs. TLS/SSH verification will remain enabled.
-Private inventory Git access will need runtime credentials independently of
-Project SCM access. Secret-bearing tasks will use appropriate logging controls,
-and artifacts will contain identities/fingerprints rather than secret contents.
+The initial four references will be `aap_operators_team`, `aap_healthcheck_team`,
+`aap_approvers_team` and `aap_admins_team`, each resolving to a distinct existing
+team reference. Add-stretch and upgrade will extend the declarative resource and
+grant/revocation lists only when their templates are delivered; their teams and
+templates are not initial prerequisites.
 
-The runtime EE build will require reviewed committed source, a qualified
-AAP base pinned by digest and resolved external dependency locks. It will derive
-runtime requirements from the Collection, exclude administration/test Collections
-and keep authenticated build configuration outside the image context.
-The exact AAP-supported core/Python/host tuple must be qualified rather than
-inferred from the CI image.
+Use Gateway role assignments with actual role-definition names/IDs and native
+Controller object types such as `awx.jobtemplate` and `awx.workflowjobtemplate`.
+Reconcile conflicting direct grants only on integration-managed resources. Audit
+organization/team/global inheritance and overlapping memberships; removing a
+direct grant alone cannot revoke inherited access. Webhooks attach only to governed
+mutation workflows. Local mutation remains an administrator/product recovery path,
+outside ordinary operator permissions and subject to the same change controls.
 
-The release helper will record Collection name/version/source SHA,
-manifest and tarball hashes, EE base and dependency-lock identity. Jobs will
-verify a single intended installed Collection and its content before host work.
-Job artifacts will bind this runtime metadata and the immutable EE image digest
-to the execution context defined under [Revision and approval binding](#revision-and-approval-binding),
-including source snapshots used for preservation checks. Upgrade evidence will
-add per-member image identities and recovery outcomes as defined above.
+Bind mutating jobs for an environment to the same qualified Container Group with
+`max_concurrent_jobs: 1`, fallback disabled and no job slicing or simultaneous
+mutation. Initial Health-Check jobs will share this group and its capacity.
+Follow-up execution-context revalidation must stay in the mutation job. Serialization governs
+host writes, not Git commits or external tools; owners must coordinate all writers
+to the fabric. Queued requests must pass the revision/approval checks above.
 
-Release owners will decide version changes and authorize publication. Different
-published content must not reuse a version.
+## Execution environment and WireGuard identity
 
-## Testing and qualification
+Customers supply the EE; this delivery will provide neither an image nor a build
+recipe. Setup will validate the existing EE reference and approved immutable image
+binding. Runtime Collection/content provenance, tool availability, actual job
+identity and role resolution require separate validation; matching configured
+metadata alone does not prove them. Preventing Project-level installation/search
+paths from shadowing the approved EE Collection remains a runtime qualification
+and hardening requirement.
 
-| Boundary | Required evidence |
-| --- | --- |
-| Local/unit | Input normalization/type rejection, complete target construction/validation, additive preservation/conflicts, Git/event/revision checks, approval expiry/context, release identity and mocked host commands |
-| Configuration rendering | AAP resource arguments, survey restrictions, success-only graph, credential separation and common scheduling bindings |
-| Real AAP 2.7 | Resource creation/reapplication, Project/inventory synchronization, EE/credential bindings, templates, surveys, schedules, webhook authentication, RBAC and actual execution |
-| Real infrastructure | Disposable-fabric deploy/add-stretch/retry/health, plus real bootc VM image preparation, serial reboot/reconnect, traffic continuity, failure-stop and guarded recovery |
+Keep administration, runtime and test dependencies separate. Administration uses
+platform/controller Collections outside ordinary gateway jobs; runtime requirements
+come from `galaxy.yml`, `requirements.txt`, `bindep.txt` and
+`meta/execution-environment.yml`; Molecule/test companion content stays outside
+the customer runtime. Use Ansible Builder's dependency metadata handling rather
+than maintaining another hard-coded dependency model.
 
-The `test/aap/` suite will reuse repository tooling. Local command mocks
-and recording plugins will not prove API parameter support, scheduler behavior,
-authorization or reboot recovery.
+### Main design issue: persistent keys without an unnecessarily specialized EE
 
-Real AAP acceptance must prove successful approval, denial, timeout, preflight
-failure, stale inventory revision, changed inputs, wrong environment/target and
-direct raw-template bypass attempts. It must exercise the canonical health
-wrapper's Project-relative path and installed-Collection role resolution inside
-the actual EE, alongside source-checkout/installed-Collection tests. Also verify
-the actual job EE binding, scheduled no-change health and competing mutation
-requests. Reapplication must distinguish resource convergence from sync actions.
+The baseline generates WireGuard keys in the Ansible controller filesystem. In
+an AAP Container Group, that controller-side task runs inside a disposable job
+pod. Losing the local cache can cause unintended key rotation; partial gateway
+updates can then leave peers trusting different identities. EE images must never
+be used as a store for private keys.
 
-GitOps tests must advance the inventory branch before preflight and during
-approval. Cover conflicting removals/edits and independent additive commits,
-complete-target reconstruction, preservation of the other addition and fresh
-approval for changed context. Verify that an unrecorded survey candidate cannot
-mutate Git-managed hosts, and that retry reloads both desired and live state.
+The initial runtime implementation will use a Kubernetes Secret backend to preserve
+keys across jobs, while retaining the local-file backend for CLI/Molecule use.
+CaC will explicitly set `wg_key_storage_backend: openshift_secret` and bind
+`wg_keys_secret_name` and `wg_keys_secret_namespace`; the pod ServiceAccount
+must have the documented Secret permissions. The Collection will create an
+initial key map when absent, reuse existing identities, derive missing public
+keys and reject detectable private/public corruption. It cannot distinguish a
+deleted/emptied Secret from first use; recovery must restore the original identity
+rather than relying on automatic regeneration.
 
-Upgrade acceptance will reuse the final Collection's lifecycle tests where
-available. AAP-specific tests must verify release/target/source binding, content
-availability through the actual EE execution path, and that no mutating Collection
-upgrade call occurs before approval.
+This backend adds job-side Kubernetes
+client libraries, `k8s`/`k8s_info` modules, Secret write permissions and cluster
+coupling. It still requires EE `wireguard-tools` if keys are generated or checked
+with controller-side `wg`. Providing no EE image does not remove those obligations
+from the customer EE. An arbitrary base EE cannot be assumed compatible.
 
-Real bootc VM acceptance must cover current-state inspection, approved image
-identity/trust, preparation/staging, already-current behavior, serial progression,
-independently serving healthy peers, reboot/reconnect, expected booted-image
-verification and post-upgrade health. Test failed preparation, failed reboot,
-failed health gates, stop-before-next-peer, guarded and mixed-version recovery,
-failed recovery and operator/console recovery. Qualify configuration integrity,
-traffic continuity and each enabled source mode before production activation.
-Distinct target identities, exclusion of competing image writers and safe
-handling of interrupted runs are required product acceptance conditions.
-Mocked commands and container-only tests cannot replace this VM evidence.
+The recommended follow-up alternative for review is **pre-provisioned identities supplied by
+a native AAP credential**, optionally backed by the customer's external secret
+manager. AAP supports encrypted fields and temporary-file/environment injection;
+the Collection would consume an explicit supplied-key interface and preserve the
+existing CLI local-file path. Native credential storage is secret management,
+not an additional topology database.
 
-Source validation will use the existing `make check OFFLINE=1` gate, extended
-with relevant adapter tests. Authenticated administration-module checks and live
-acceptance will require trusted, opt-in environments. Untrusted PR jobs must not
-receive AAP, lab or publication credentials.
+| Approach to qualify | Benefit | Required tradeoff / remaining work |
+| --- | --- | --- |
+| Native AAP credential with reviewed keypairs | Durable identities across pod deletion; no job-side Kubernetes Secret API | Administrator provisions/imports keys; add a Collection consume-only interface and preserve keypair validation |
+| External secret manager linked to AAP credentials | Reuse existing enterprise storage and rotation controls | Qualify the provider's native lookup and snapshot/rotation policy |
+| Precreated Secret mounted read-only through the Container Group pod spec | Job reads a file instead of calling Kubernetes | Customer owns namespace/mount permissions and initial keys; still needs a supplied-key Collection interface |
+| Current local-cache generation on persistent storage | Retains automatic generation | Requires shared storage/permissions/concurrency design and EE `wg` |
+| Keys generated and retained on gateways | Could keep private keys on their owning hosts and remove EE `wg` | Larger Collection lifecycle, public-key exchange and recovery work; not an AAP adapter workaround |
 
-Production activation will require qualified product support and real AAP/runtime
-and infrastructure acceptance evidence.
+The preferred supplied-key flow would be:
+
+1. An administrator generates or migrates reviewed keypairs outside ordinary
+   Deploy, stores them in the selected credential system and binds one identity
+   set per fabric. Existing deployments retain their current private identities.
+2. AAP injects material into each authorized job through its native credential
+   mechanism. No key values appear in Git, surveys, public extra-vars or artifacts.
+3. The Collection validates completeness and public/private consistency before
+   networking changes and consumes the same identities on every retry.
+4. Missing/corrupt identities fail closed; no automatic generation fallback or
+   silent rotation. Rotation is an explicit reviewed administrative action.
+
+Removing `wg` from the EE additionally requires a qualified validation mechanism.
+For example, Collection-owned read-only derivation could run on a gateway already
+providing `wg`, using standard input with `no_log`/diff suppression. This needs
+image/version and task-order validation; do not replace pair validation with only
+a base64/length check or add custom cryptography to AAP.
+
+**Decision required before changing the initial backend:** supplied keys change the earlier
+automatic first-use generation/persistence requirement. Confirm whether automatic
+generation during Deploy is mandatory, select the durable owner and approve the
+migration/recovery contract. The initial delivery will retain the Secret backend
+and its dependencies; credential-only consumption is not yet provided. Qualify
+that initial backend before real gateway execution. Bind key changes/rotation
+to approval validity through nonsecret identities, not private-key hashes in logs.
+
+Workload discovery is independent: populate `cloud_workload` and required
+`private_ip` values in inventory to use the existing static-peer path without
+querying Kubernetes. Customers opting into dynamic discovery still need its
+Kubernetes dependencies and credentials. Optional paths must retain accurate
+dependency metadata; PyYAML and other libraries may also serve ordinary Ansible
+or other Collection features and must not be removed indiscriminately.
+
+Add a read-only runtime readiness check before gateway mutation as follow-up: verify
+required tools, Python/library versions, Collection/role resolution and the
+selected key source. Do not install missing packages at job launch. This check
+must work on an unconfigured fabric and is distinct from full-fabric health.
+Image pull, SCC, network access and credential permissions require real execution.
+An optional reference EE recipe is a possible follow-up; shipping a maintained
+production image would require its own build, registry, patching and qualification
+ownership. Neither is part of the initial AAP object-configuration delivery.
+
+## CI, packaging and publication
+
+Supported AAP setup content will ship in the **same versioned Collection artifact**
+as the gateway roles. Extend packaging allowlists/required-path checks for `aap/`,
+keep `extensions/`, lab inventory, caches, secrets and test fixtures excluded, and
+verify the built payload rather than inferring publication from source placement.
+
+1. PR CI runs offline schema/resource rendering, survey, input, safety and package
+   tests through the existing repository gates, plus Collection lint/sanity checks.
+   No untrusted PR job receives AAP administrator, lab or publishing credentials.
+2. Build `network.evpn_gateway` from `ansible/`. Install the tarball into a clean
+   environment, resolve the shipped setup includes/imports and verify runtime and
+   administration dependency separation.
+3. A trusted, authorized release pipeline publishes the tested Collection content
+   to the approved Automation Hub endpoint. Retain source revision, Collection
+   version, tarball checksum and verified manifest/content identity; perform
+   customer-endpoint readback and applicable signature verification.
+4. The consumer installs the Collection from Hub, installs separate administration
+   dependencies and explicitly runs the shipped AAP setup playbook against their
+   Platform Gateway using private inputs. Installation alone creates no AAP objects.
+5. The native AAP Project synchronizes the reviewed automation revision; configured
+   templates/workflows then launch Collection operations in the customer's EE.
+
+Setup calls AAP APIs to create configuration objects; it does not upload the
+Collection to Hub or publish an EE. Hub distributes the setup playbooks, while AAP
+stores the configured templates/workflows. Project-relative job entrypoints still
+need matching Project content and qualified installed-Collection resolution.
+Document invocation from both a source checkout and an installed Collection;
+do not assume an arbitrary `aap/` playbook supports FQCN launch without an explicit
+tested Collection playbook entrypoint.
+
+Reuse the repository's [Collection artifact/publication contract](context/evpn-aws/ci-bootstrap-spec.md#collection-and-ee-artifacts).
+The authorized publisher, destination/content class and release ownership remain
+subject to [decision 15](context/evpn-aws/kickoff-decisions.md#decisions-at-a-glance).
+Do not add a separate template publishing service or assume a particular CI
+provider is already authorized to publish to Red Hat Automation Hub.
 
 ## Delivery and acceptance
 
-Each numbered branch will start from the relevant current `main` after its
-prerequisites are merged. The sequence is review/merge order, not stacked ancestry.
+The first review unit will be `aap-deploy-health-cac`, combining initialization,
+Deploy and Health-Check. Do not split those implemented dependencies into separate
+initialization/deploy/health delivery branches. Its initialization means validating
+and binding customer-owned shared resources, optionally importing inventory, and
+creating the two-operation native configuration; it does not provision the AAP
+installation, Project, EE, execution group, credentials or teams.
 
-| Phase | Planned scope | Acceptance evidence |
+Subsequent branch names below are proposed review units. Each starts directly
+from the relevant current `main`; dependencies must merge to `main` first rather
+than using stacked branch ancestry. No existing branch rename is required by this
+delivery breakdown.
+
+| Delivery / branch | Scope and subtasks | Acceptance evidence |
 | --- | --- | --- |
-| `aap-design-documentation` | `plans/context/evpn-aws/aap.md` | Clear baseline/new-work boundaries and valid links |
-| `aap-aap-initialization` | Shared Projects, inventory/source, credential references, runtime EE and capacity | Reapplication/sync, no templates referencing missing playbooks |
-| `aap-operation-deploy` | Adapter, validation, stable identity, deploy JT and focused tests | Existing deploy reused, invalid input rejected, identity preserved |
-| `aap-operation-add-stretch` | Complete additive target, live preflights and Collection preservation guards | Preservation, conflict rejection and safe retry |
-| `aap-operation-health-check` | Health binding, classification and configurable schedule | Canonical no-change execution and failure propagation |
-| `aap-operation-upgrade` | Catalog/source and peer binding around the separate Collection upgrade, EE artifact access and integration tests | Merged dependency and real VM safety/recovery qualification; product guards resolved |
-| `aap-rbac-gitops-prod-approval` | Workflow governance, RBAC, webhook/revision binding and common serialization | Live approval, authorization, context and concurrency qualification |
+| Initial `aap-deploy-health-cac` | Shared BYOI initialization and inventory import/binding; both canonical adapters; required Deploy survey; native Deploy approval; four-team RBAC; health scheduling/removal; optional workflow receiver plumbing; Secret-backed key persistence; packaging, docs and offline tests | Source/package checks pass and configuration-only AAP testing creates both JTs, survey, workflow/approval and team access with repeat convergence; runtime acceptance is a separate gate below |
+| Follow-up `aap-operation-add-stretch` | Collection preservation/observation interface and additive safeguards, then the thin survey adapter and its governed access | Complete-target, conflict/drift, independent-addition, preservation and retry matrix passes |
+| Follow-up `aap-operation-upgrade` | Final merged CORENET-7510 / PR #62 interface, approved appliance release and serial Collection lifecycle, with operation-specific grants | No pre-approval mutation; real bootc/redundancy/recovery qualification passes |
+| Follow-up `aap-rbac-gitops-prod-approval` | Extend initial native governance with automated preflight/context revalidation, complete webhook input delivery, revision/routing policy and future-operation cleanup/grants | Real AAP exact-context, stale-event, changed-approval, routing, inheritance and overlapping-operation matrix passes |
+| WireGuard/EE follow-up after decision | Evaluate native credential-backed supplied keys versus the initial Secret backend; automate runtime readiness as appropriate | Selected identity owner, migration/generation behavior, dependency reduction and recovery are qualified without weakening keypair validation |
+
+Initial API/UI acceptance covers creation and reconciliation of AAP objects; it
+does not require running Deploy or Health-Check against placeholder hosts. Disable
+the health schedule and webhook delivery for that test. Actual gateway execution
+requires a qualified customer EE, Secret access, real inventory/SSH and the runtime
+tests above. Native approval and direct RBAC ship now; they do not establish the
+stronger automatic stale-context or complete GitOps guarantees by themselves.
+
+Do not expose add-stretch or upgrade as full-deploy aliases or stubs. Keep CI
+packaging checks and release publication with the combined initial delivery,
+using the same Collection pipeline without waiting for all four operations.
+
