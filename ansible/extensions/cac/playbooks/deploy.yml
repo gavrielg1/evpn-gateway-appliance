@@ -1,0 +1,77 @@
+---
+# Survey adaptation only. The canonical Collection playbook owns all product
+# validation, deployment and health behavior. No runtime AAP credentials are used.
+- name: Reject empty or ambiguous AAP deployment targets
+  ansible.builtin.import_playbook: validate-targets.yml
+
+- name: Validate AAP deployment input shape before canonical deployment
+  hosts: cloud_infra:onprem_appliances
+  connection: local
+  become: false
+  gather_facts: false
+  any_errors_fatal: true
+  vars: &deployment_inputs
+    stretches: "{{ aap_survey_stretches | from_json }}"
+    bgp: >-
+      {{ {'onprem_asn': aap_survey_onprem_asn | int,
+          'infra_asn': aap_survey_infra_asn | int,
+          'workload_asn': aap_survey_workload_asn | int,
+          'max_prefix': aap_survey_max_prefix | int} }}
+    tunnel: >-
+      {{ {'type': aap_survey_transport, 'mtu_mode': aap_survey_mtu_mode,
+          'onprem_ip': aap_survey_onprem_ip, 'cloud_ip': aap_survey_cloud_ip,
+          'network_cidr': aap_survey_network_cidr, 'port': aap_survey_wireguard_port | int} }}
+  tasks:
+    - name: Require every deployment survey answer before resolving the target
+      ansible.builtin.assert:
+        that:
+          - vars[item] is defined
+          - vars[item] is not none
+          - vars[item] | string | trim | length > 0
+        fail_msg: Complete every required deployment survey question in the AAP launch dialog.
+      loop:
+        - aap_survey_stretches
+        - aap_survey_onprem_asn
+        - aap_survey_infra_asn
+        - aap_survey_workload_asn
+        - aap_survey_max_prefix
+        - aap_survey_transport
+        - aap_survey_mtu_mode
+        - aap_survey_onprem_ip
+        - aap_survey_cloud_ip
+        - aap_survey_network_cidr
+        - aap_survey_wireguard_port
+
+    - name: Require a complete nonempty JSON stretch list and supported transport
+      ansible.builtin.assert:
+        that:
+          - stretches is sequence and stretches is not string and stretches is not mapping
+          - stretches | length > 0
+          - tunnel.type == 'wireguard'
+        fail_msg: Supply a nonempty JSON array of all desired stretches and use the supported WireGuard transport.
+
+    - name: Require JSON objects with numeric VLAN fields before Collection validation
+      ansible.builtin.assert:
+        that:
+          - item is mapping
+          - item.vlan is defined
+          - item.vlan is integer
+        fail_msg: Each stretch must be a JSON object with a numeric vlan; use 100 rather than a quoted numeric string.
+      loop: "{{ stretches }}"
+
+    # Survey answers stay user input. Comparing them with persistent inventory
+    # prevents later scheduled health jobs from observing a different target.
+    - name: Require the survey target to match saved inventory desired state
+      ansible.builtin.assert:
+        that:
+          - hostvars[inventory_hostname].stretches is defined
+          - hostvars[inventory_hostname].bgp is defined
+          - hostvars[inventory_hostname].tunnel is defined
+          - stretches | sort(attribute='vlan') == hostvars[inventory_hostname].stretches | sort(attribute='vlan')
+          - bgp == hostvars[inventory_hostname].bgp
+          - tunnel == hostvars[inventory_hostname].tunnel
+        fail_msg: Import or update the complete inventory desired state, then enter matching survey values before requesting deployment.
+
+- name: Invoke the existing Collection deployment and its canonical input validation
+  ansible.builtin.import_playbook: ../../../playbooks/deploy.yml
+  vars: *deployment_inputs

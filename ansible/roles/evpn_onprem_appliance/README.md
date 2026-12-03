@@ -60,3 +60,10 @@ left unset — only override them if your VPC/pod-network CIDRs differ.
         cloud_gateway: 10.42.1.2
     trunk_interface: trunk0
 ```
+
+## Persistent transport identity
+
+The shared key task honors `wg_key_storage_backend`, `wg_keys_secret_name` and
+`wg_keys_secret_namespace`. Pod jobs default to a Kubernetes Secret; local runs
+retain the existing file cache. Both sides must use the same backed-up identity.
+See the [relay key-storage contract](../evpn_cloud_infra/README.md#wireguard-identity-storage).

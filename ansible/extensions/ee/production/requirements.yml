@@ -1,0 +1,16 @@
+---
+collections:
+  - name: _collection/network-evpn_gateway.tar.gz
+    type: file
+  # Keep these constraints aligned with ansible/galaxy.yml; the offline test checks
+  # the match. Release qualification must lock a compatible dependency resolution.
+  - name: containers.podman
+    version: '>=1.10.0'
+  - name: ansible.posix
+    version: '>=1.5.0'
+  - name: amazon.aws
+    version: '>=7.0.0'
+  - name: ansible.utils
+    version: '>=2.10.0'
+  - name: kubernetes.core
+    version: '>=2.4.0'

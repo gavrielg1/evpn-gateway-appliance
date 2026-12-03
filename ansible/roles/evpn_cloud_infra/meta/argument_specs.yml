@@ -1,5 +1,20 @@
 ---
 argument_specs:
+  wireguard_keys:
+    short_description: Load persistent WireGuard identity without configuring gateway hosts.
+    options: &key_storage_options
+      wg_key_storage_backend:
+        type: str
+        choices: [local_file, openshift_secret]
+        description: Defaults to openshift_secret in Kubernetes pods and local_file elsewhere.
+      wg_keys_secret_name:
+        type: str
+        default: evpn-gateway-wg-keys
+        description: Name of the Opaque Secret containing the keys.yml key map.
+      wg_keys_secret_namespace:
+        type: str
+        default: ''
+        description: Empty resolves POD_NAMESPACE or the mounted ServiceAccount namespace.
   main:
     short_description: Configure the cloud-side EVPN relay (terminates the on-prem transport and configures FRR).
     description:
@@ -9,6 +24,7 @@ argument_specs:
         end-to-end.
       - Workload peers are read from the cloud_workload inventory group.
     options: &role_options
+      <<: *key_storage_options
       frr_kubernetes_namespace:
         type: str
         default: openshift-frr-k8s

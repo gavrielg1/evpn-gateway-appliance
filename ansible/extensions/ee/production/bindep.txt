@@ -1,0 +1,2 @@
+wireguard-tools [platform:rpm]
+openssh-clients [platform:rpm]

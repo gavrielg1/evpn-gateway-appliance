@@ -1,0 +1,34 @@
+---
+# AAP scope validation only. Run before either canonical Collection operation so
+# an empty/misgrouped inventory cannot produce a successful job that checks nothing.
+- name: Validate the complete AAP gateway target set
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  tasks:
+    - name: Require a full fabric with separate relay and appliance hosts
+      ansible.builtin.assert:
+        that:
+          - ansible_limit | default('') | length == 0
+          - groups.get('cloud_infra', []) | length > 0
+          - groups.get('onprem_appliances', []) | length > 0
+          - groups.get('cloud_infra', []) | intersect(groups.get('onprem_appliances', [])) | length == 0
+        fail_msg: Use the full inventory with nonempty, disjoint cloud_infra and onprem_appliances groups; host limits are disabled.
+
+    - name: Initialize the management identity comparison for this job
+      ansible.builtin.set_fact:
+        _cac_management_targets: []
+        cacheable: false
+
+    - name: Collect management identities without contacting any target
+      ansible.builtin.set_fact:
+        _cac_management_targets: "{{ (_cac_management_targets | default([])) + [hostvars[item].ansible_host | default(item) | string] }}"
+        cacheable: false
+      loop: "{{ groups['cloud_infra'] + groups['onprem_appliances'] }}"
+      no_log: true
+
+    - name: Reject duplicate management targets across gateway inventory identities
+      ansible.builtin.assert:
+        that: _cac_management_targets | unique | length == _cac_management_targets | length
+        fail_msg: Give each managed gateway one inventory identity; duplicate management addresses are not permitted.

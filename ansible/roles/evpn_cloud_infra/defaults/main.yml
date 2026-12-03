@@ -1,0 +1,7 @@
+---
+# In a pod, keys must outlive its filesystem. An explicit local_file override
+# keeps CLI/Molecule behavior available even when the test runner is itself a pod.
+wg_key_storage_backend: "{{ 'openshift_secret' if lookup('ansible.builtin.env', 'KUBERNETES_SERVICE_HOST') | length > 0 else 'local_file' }}"
+wg_keys_secret_name: evpn-gateway-wg-keys
+# Empty means POD_NAMESPACE, then the mounted ServiceAccount namespace file.
+wg_keys_secret_namespace: ''

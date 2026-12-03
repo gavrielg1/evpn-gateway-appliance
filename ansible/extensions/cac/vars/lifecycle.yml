@@ -1,0 +1,180 @@
+---
+# Native surveys collect flat inputs; the deploy adapter maps them to the existing
+# Collection model. Every answer is required at launch; no deployment values are prefilled.
+# The governed Deploy workflow exposes the same launch contract as its job.
+cac_deploy_survey:
+  name: EVPN deployment parameters
+  description: Complete target configuration; approval is required before governed deployment.
+  spec:
+    - question_name: Complete stretch list (JSON)
+      question_description: Supply every desired stretch; full deploy can remove omitted owned networking resources.
+      variable: aap_survey_stretches
+      type: textarea
+      required: true
+      min: 2
+      max: 16384
+    - question_name: On-prem BGP ASN
+      variable: aap_survey_onprem_asn
+      type: integer
+      required: true
+      min: 1
+      max: 4294967295
+    - question_name: Relay BGP ASN
+      variable: aap_survey_infra_asn
+      type: integer
+      required: true
+      min: 1
+      max: 4294967295
+    - question_name: Workload BGP ASN
+      variable: aap_survey_workload_asn
+      type: integer
+      required: true
+      min: 1
+      max: 4294967295
+    - question_name: BGP maximum prefixes
+      variable: aap_survey_max_prefix
+      type: integer
+      required: true
+      min: 1
+      max: 4294967295
+    - question_name: Transport
+      question_description: WireGuard is the supported end-to-end topology in this integration.
+      variable: aap_survey_transport
+      type: multiplechoice
+      choices: wireguard
+      required: true
+    - question_name: MTU mode
+      variable: aap_survey_mtu_mode
+      type: multiplechoice
+      choices: "safe\nunsafe"
+      required: true
+    - question_name: On-prem tunnel IPv4 address
+      variable: aap_survey_onprem_ip
+      type: text
+      required: true
+      min: 7
+      max: 15
+    - question_name: Relay tunnel IPv4 address
+      variable: aap_survey_cloud_ip
+      type: text
+      required: true
+      min: 7
+      max: 15
+    - question_name: Tunnel network CIDR
+      variable: aap_survey_network_cidr
+      type: text
+      required: true
+      min: 9
+      max: 18
+    - question_name: WireGuard UDP port
+      variable: aap_survey_wireguard_port
+      type: integer
+      required: true
+      min: 1
+      max: 65535
+
+cac_job_templates:
+  - name: EVPN Gateway - Deploy
+    operation: deploy
+    playbook: ansible/extensions/cac/playbooks/deploy.yml
+    ask_limit_on_launch: false
+    survey_enabled: true
+    survey_spec: "{{ cac_deploy_survey }}"
+    webhook_service: ''
+  - name: EVPN Gateway - Health-Check
+    operation: health-check
+    playbook: ansible/extensions/cac/playbooks/health-check.yml
+    ask_limit_on_launch: false
+    survey_enabled: false
+    webhook_service: ''
+
+# One Deploy operation for first deployment and subsequent approved reruns.
+# Canonical deploy already performs input validation and post-deployment health.
+cac_workflows:
+  - name: EVPN Gateway - Deploy Workflow
+    survey_spec: "{{ cac_deploy_survey }}"
+    nodes:
+      - identifier: approval
+        approval_node:
+          name: Approve EVPN deployment
+          description: Review the complete target and cancel duplicate or stale requests before approval.
+          timeout: "{{ aap_approval_timeout }}"
+        success_nodes: [deploy]
+      - identifier: deploy
+        unified_job_template: EVPN Gateway - Deploy
+        success_nodes: []
+
+# Native resource references shared by grants and revocations. Future operations
+# must extend these lists together with their templates; the tests enforce coverage.
+cac_job_targets: &job_targets
+  - {name: EVPN Gateway - Deploy, type: awx.jobtemplate, organization: "{{ aap_organization }}"}
+  - {name: EVPN Gateway - Health-Check, type: awx.jobtemplate, organization: "{{ aap_organization }}"}
+cac_mutation_targets: &mutation_targets
+  - {name: EVPN Gateway - Deploy, type: awx.jobtemplate, organization: "{{ aap_organization }}"}
+cac_health_targets: &health_targets
+  - {name: EVPN Gateway - Health-Check, type: awx.jobtemplate, organization: "{{ aap_organization }}"}
+cac_workflow_targets: &workflow_targets
+  - {name: EVPN Gateway - Deploy Workflow, type: awx.workflowjobtemplate, organization: "{{ aap_organization }}"}
+
+# Enforce direct grants for the four managed teams. This also removes health
+# execution from the legacy operator team, which now launches Deploy only.
+# Inherited roles and overlapping team members require native AAP access review.
+cac_rbac_absent:
+  - team: "{{ aap_operators_team }}"
+    role_definition: "{{ aap_role_definitions.job_execute }}"
+    assignment_objects: *job_targets
+  - team: "{{ aap_approvers_team }}"
+    role_definition: "{{ aap_role_definitions.job_execute }}"
+    assignment_objects: *job_targets
+  - team: "{{ aap_healthcheck_team }}"
+    role_definition: "{{ aap_role_definitions.job_execute }}"
+    assignment_objects: *mutation_targets
+  - team: "{{ aap_healthcheck_team }}"
+    role_definition: "{{ aap_role_definitions.workflow_execute }}"
+    assignment_objects: *workflow_targets
+  - team: "{{ aap_healthcheck_team }}"
+    role_definition: "{{ aap_role_definitions.workflow_approve }}"
+    assignment_objects: *workflow_targets
+  - team: "{{ aap_operators_team }}"
+    role_definition: "{{ aap_role_definitions.workflow_approve }}"
+    assignment_objects: *workflow_targets
+  - team: "{{ aap_approvers_team }}"
+    role_definition: "{{ aap_role_definitions.workflow_execute }}"
+    assignment_objects: *workflow_targets
+
+  - team: "{{ aap_operators_team }}"
+    role_definition: "{{ aap_role_definitions.job_admin }}"
+    assignment_objects: *job_targets
+  - team: "{{ aap_operators_team }}"
+    role_definition: "{{ aap_role_definitions.workflow_admin }}"
+    assignment_objects: *workflow_targets
+  - team: "{{ aap_healthcheck_team }}"
+    role_definition: "{{ aap_role_definitions.job_admin }}"
+    assignment_objects: *job_targets
+  - team: "{{ aap_healthcheck_team }}"
+    role_definition: "{{ aap_role_definitions.workflow_admin }}"
+    assignment_objects: *workflow_targets
+  - team: "{{ aap_approvers_team }}"
+    role_definition: "{{ aap_role_definitions.job_admin }}"
+    assignment_objects: *job_targets
+  - team: "{{ aap_approvers_team }}"
+    role_definition: "{{ aap_role_definitions.workflow_admin }}"
+    assignment_objects: *workflow_targets
+
+# Role names remain configurable to match the installed Gateway definitions.
+cac_rbac:
+  - team: "{{ aap_healthcheck_team }}"
+    role_definition: "{{ aap_role_definitions.job_execute }}"
+    assignment_objects: *health_targets
+  - team: "{{ aap_operators_team }}"
+    role_definition: "{{ aap_role_definitions.workflow_execute }}"
+    assignment_objects: *workflow_targets
+  - team: "{{ aap_approvers_team }}"
+    role_definition: "{{ aap_role_definitions.workflow_approve }}"
+    assignment_objects: *workflow_targets
+  - team: "{{ aap_admins_team }}"
+    role_definition: "{{ aap_role_definitions.job_admin }}"
+    assignment_objects: *job_targets
+  - team: "{{ aap_admins_team }}"
+    role_definition: "{{ aap_role_definitions.workflow_admin }}"
+    assignment_objects: *workflow_targets

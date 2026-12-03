@@ -41,6 +41,9 @@ provisioner:
   inventory:
     group_vars:
       all:
+        # Offline role tests must not select a live Secret backend when the test
+        # controller happens to run inside a Kubernetes CI pod.
+        wg_key_storage_backend: local_file
         # The instance is reached over the podman connection plugin; use podman-remote (the CI image's
         # binary), which targets the mounted rootful socket via CONTAINER_HOST.
         ansible_podman_executable: podman-remote

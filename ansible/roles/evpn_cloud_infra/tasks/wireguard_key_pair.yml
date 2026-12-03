@@ -1,0 +1,48 @@
+---
+# Included only from the no_log controller-side Secret block. Missing public keys
+# can be derived; a lost private key or a mismatched pair requires reviewed recovery.
+- name: Reject lost private identities and unsupported check mode initialization
+  ansible.builtin.assert:
+    that:
+      - _evpn_wg_keys.get('wg_' ~ _evpn_wg_pair ~ '_private', '') is string
+      - _evpn_wg_keys.get('wg_' ~ _evpn_wg_pair ~ '_public', '') is string
+      - _evpn_wg_keys.get('wg_' ~ _evpn_wg_pair ~ '_public', '') | length == 0 or _evpn_wg_keys.get('wg_' ~ _evpn_wg_pair ~ '_private', '') | length > 0
+      - not ansible_check_mode or _evpn_wg_keys.get('wg_' ~ _evpn_wg_pair ~ '_private', '') | length > 0
+    fail_msg: Restore missing private identity from backup; key initialization is not supported in check mode.
+  no_log: true
+
+- name: Generate a missing private identity in memory
+  ansible.builtin.command: wg genkey
+  register: _evpn_wg_generated
+  changed_when: true
+  when: _evpn_wg_keys.get('wg_' ~ _evpn_wg_pair ~ '_private', '') | length == 0
+  no_log: true
+
+- name: Retain the existing private key or the newly generated one
+  ansible.builtin.set_fact:
+    _evpn_wg_keys: >-
+      {{ _evpn_wg_keys | combine({('wg_' ~ _evpn_wg_pair ~ '_private'):
+         _evpn_wg_keys.get('wg_' ~ _evpn_wg_pair ~ '_private') or _evpn_wg_generated.stdout}) }}
+    cacheable: false
+  no_log: true
+
+- name: Derive the public key to validate the stored pair
+  ansible.builtin.command: wg pubkey
+  args:
+    stdin: "{{ _evpn_wg_keys['wg_' ~ _evpn_wg_pair ~ '_private'] }}"
+  register: _evpn_wg_derived
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Refuse a stored public key that disagrees with its private key
+  ansible.builtin.assert:
+    that: _evpn_wg_keys.get('wg_' ~ _evpn_wg_pair ~ '_public', _evpn_wg_derived.stdout) in ['', _evpn_wg_derived.stdout]
+    fail_msg: Stored WireGuard public and private keys disagree; restore the reviewed identity.
+  no_log: true
+
+- name: Complete the in-memory keypair without rotating it
+  ansible.builtin.set_fact:
+    _evpn_wg_keys: "{{ _evpn_wg_keys | combine({('wg_' ~ _evpn_wg_pair ~ '_public'): _evpn_wg_derived.stdout}) }}"
+    cacheable: false
+  no_log: true

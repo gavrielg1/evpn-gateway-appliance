@@ -6,3 +6,7 @@
 boto3
 botocore
 netaddr>=0.10.1
+# Kubernetes Secret persistence and peer discovery in controller-side tasks.
+kubernetes>=24.2.0
+PyYAML>=3.11
+jsonpatch

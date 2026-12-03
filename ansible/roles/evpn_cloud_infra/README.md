@@ -40,3 +40,22 @@ pods on the Ansible controller into `cloud_workload`.
 - WireGuard key generation/loading (`tasks/wireguard_keys.yml`) only runs
   for `tunnel.type: wireguard`; every task touching key material sets
   `no_log: true`.
+
+## WireGuard identity storage
+
+`wg_key_storage_backend` defaults to `openshift_secret` when
+`KUBERNETES_SERVICE_HOST` is set, otherwise `local_file`. The local backend retains
+`{{ playbook_dir }}/../.wg-keys/keys.yml` with directory mode 0700 and file mode 0600.
+Pod jobs use the Opaque Secret `wg_keys_secret_name` (default
+`evpn-gateway-wg-keys`), with the four-key YAML map in its `keys.yml` data entry.
+`wg_keys_secret_namespace` overrides `POD_NAMESPACE` and the mounted ServiceAccount
+namespace. The job identity needs get/create/patch/update access to that Secret.
+Precreate the empty Secret to avoid granting create; no delete/list is required.
+
+Existing private identities are preserved; missing public keys are derived and
+verified. Missing private keys with existing public identities and mismatched pairs
+fail for reviewed recovery. API errors never fall back to ephemeral local files.
+Secret writes use the observed resourceVersion; conflicting writers fail. Keep
+all fabric writers serialized and back up the Secret; base64 is not encryption.
+Migrate the existing local key file before the first pod run on a deployed fabric.
+Source-only AAP setup and RBAC examples are in `extensions/cac/README.md`.

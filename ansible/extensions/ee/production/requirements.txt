@@ -1,0 +1,7 @@
+# Same runtime requirements as ansible/requirements.txt; checked by the offline suite.
+boto3
+botocore
+netaddr>=0.10.1
+kubernetes>=24.2.0
+PyYAML>=3.11
+jsonpatch

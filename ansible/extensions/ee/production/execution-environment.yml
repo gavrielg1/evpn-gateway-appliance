@@ -1,0 +1,23 @@
+---
+# Production runtime recipe, not the lab EE. Keep the Red Hat supplied core and
+# runner; the 2.16 stream satisfies the Collection minimum without a pip upgrade.
+version: 3
+images:
+  base_image:
+    name: registry.redhat.io/ansible-automation-platform-27/ee-minimal-rhel9:2.16
+dependencies:
+  galaxy: requirements.yml
+  python: requirements.txt
+  system: bindep.txt
+options:
+  package_manager_path: /usr/bin/microdnf
+additional_build_files:
+  - src: network-evpn_gateway.tar.gz
+    dest: _collection
+additional_build_steps:
+  append_final:
+    # Project-root launches do not load ansible/ansible.cfg. Resolve the existing
+    # short role names from the Collection installed in this EE, not source roles.
+    - ENV ANSIBLE_ROLES_PATH=/usr/share/ansible/collections/ansible_collections/network/evpn_gateway/roles
+    - RUN python3 -c "from ansible.release import __version__; assert tuple(map(int, __version__.split('.')[:2])) >= (2, 16)"
+    - RUN ansible-galaxy collection list network.evpn_gateway

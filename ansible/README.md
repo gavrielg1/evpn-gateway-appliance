@@ -222,3 +222,13 @@ root. Changes that add major functionality must add tests to the Molecule
 
 Apache-2.0; see [LICENSE](LICENSE). Contributors follow the
 [Ansible Code of Conduct](https://docs.ansible.com/ansible/latest/community/code_of_conduct.html).
+
+## AAP configuration and runtime EE
+
+Source-only administration lives under `extensions/cac/`; its README describes
+BYOI resource references, native Day-1/Day-2 approval workflows, health scheduling
+and Container Group ServiceAccount permissions. Only deploy and canonical health
+are exposed. `extensions/ee/production/` defines the separate runtime EE. Both
+remain outside the published Collection artifact, as do the existing test suites.
+WireGuard key storage supports persistent Kubernetes Secrets for ephemeral pod
+jobs while preserving the local-file backend for CLI/Molecule use.

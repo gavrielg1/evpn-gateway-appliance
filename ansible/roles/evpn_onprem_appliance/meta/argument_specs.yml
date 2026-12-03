@@ -8,6 +8,18 @@ argument_specs:
         the VLAN trunk on a physical interface, per-stretch VXLAN interfaces
         and bridges, and FRR configured as the on-prem VTEP.
     options: &role_options
+      wg_key_storage_backend:
+        type: str
+        choices: [local_file, openshift_secret]
+        description: Shared relay key storage; defaults to openshift_secret in pods and local_file elsewhere.
+      wg_keys_secret_name:
+        type: str
+        default: evpn-gateway-wg-keys
+        description: Name of the Opaque Secret containing the keys.yml key map.
+      wg_keys_secret_namespace:
+        type: str
+        default: ''
+        description: Empty resolves POD_NAMESPACE or the mounted ServiceAccount namespace.
       infra_relay_host:
         type: str
         required: true

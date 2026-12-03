@@ -27,6 +27,9 @@
     name: "{{ item.spec.nodeName }}"
     groups: cloud_workload
     private_ip: "{{ item.status.hostIP }}"
+  # Discovery changes only this job's in-memory inventory, never managed systems.
+  # Report it as an observation so standalone health retains a no-change recap.
+  changed_when: false
   loop: "{{ _evpn_cloud_infra_frr_pods.resources }}"
   loop_control:
     label: "{{ item.spec.nodeName }}"

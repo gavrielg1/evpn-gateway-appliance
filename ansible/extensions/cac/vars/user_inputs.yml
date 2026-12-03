@@ -1,0 +1,43 @@
+---
+# Existing-resource references and environment data only. CaC-created object
+# names are fixed in lifecycle.yml/configure.yml, not consumer naming options.
+# Copy outside Git and override with -e @/private/evpn-aap.yml. Authentication is environment-only.
+aap_organization: ''
+aap_project: ''
+aap_inventory: ''  # existing/scm reference only; local_file creates EVPN Gateway - Inventory
+# local_file imports a user-owned static inventory and adjacent variable files.
+# existing only binds an AAP inventory; scm verifies its reviewed Git source.
+aap_inventory_mode: local_file  # local_file | existing | scm
+aap_inventory_file: ''  # absolute local path to hosts.yml or hosts.ini
+# The following two inputs are required only in scm mode.
+aap_inventory_source: ''
+aap_inventory_revision: ''
+# Expected synchronized automation commit SHA, not a branch name (main is valid in AAP).
+aap_project_revision: ''
+aap_execution_environment: ''
+aap_execution_environment_image: ''  # approved registry/repository@sha256:digest
+aap_instance_group: ''  # existing Container Group with max_concurrent_jobs: 1
+aap_machine_credential: ''
+aap_cloud_credential: ''  # optional existing runtime/discovery credential
+aap_webhook_credential: ''  # Git-provider PAT credential name, not webhook HMAC key
+aap_operators_team: ''  # deploy workflow launch only
+aap_healthcheck_team: ''  # standalone/scheduled health only; distinct from deployers
+aap_approvers_team: ''
+aap_admins_team: ''
+# Deployment topology is entered in the AAP UI survey at launch, not during CaC bootstrap.
+aap_role_definitions:
+  job_execute: JobTemplate Execute
+  workflow_execute: WorkflowJobTemplate Execute
+  workflow_approve: WorkflowJobTemplate Approve
+  job_admin: JobTemplate Admin
+  workflow_admin: WorkflowJobTemplate Admin
+aap_webhook_service: ''  # empty disables webhooks; github or gitlab enables them
+# Scheduling is bootstrap configuration, independent of deployment survey answers.
+aap_healthcheck_interval_minutes: 5
+# A stable UTC anchor keeps reapplication idempotent; past starts use the next occurrence.
+# Override the whole rule for a specific start/timezone; an empty rule removes the schedule.
+aap_healthcheck_rrule: "DTSTART:20260101T000000Z RRULE:FREQ=MINUTELY;INTERVAL={{ aap_healthcheck_interval_minutes }}"
+aap_approval_timeout: 3600
+# Job bindings enforce pod persistence; these settings can also be in inventory.
+wg_keys_secret_name: evpn-gateway-wg-keys
+wg_keys_secret_namespace: ''  # required execution namespace for the CaC contract
