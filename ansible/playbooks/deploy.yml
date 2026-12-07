@@ -8,26 +8,80 @@
 - name: Validate appliance and relay inputs
   ansible.builtin.import_playbook: validate_inputs.yml
 
+# Reuse each role's own tasks in read-only mode before any gateway changes.
+# Both native workflow preflight and execution run these relevant safety checks.
+- name: Validate an additive request against the existing fabric
+  hosts: cloud_infra:onprem_appliances
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    evpn_validate_only: true
+  tasks:
+    - name: Check the existing relay without changing WireGuard or routes
+      ansible.builtin.include_role:
+        name: evpn_cloud_infra
+      when:
+        - evpn_add_stretch | default(false) | bool
+        - not (evpn_preflight_complete | default(false) | bool)
+        - "'cloud_infra' in group_names"
+
+    - name: Check appliance ownership and the requested VLAN without changing networking
+      ansible.builtin.include_role:
+        name: evpn_onprem_appliance
+      when:
+        - evpn_add_stretch | default(false) | bool
+        - not (evpn_preflight_complete | default(false) | bool)
+        - "'onprem_appliances' in group_names"
+
+    # stretches is the Collection's existing input; pre-health excludes the pending VNI.
+    - name: Check existing service health without requiring the new VNI yet # noqa: var-naming[no-role-prefix]
+      ansible.builtin.include_role:
+        name: evpn_health_check
+      vars:
+        stretches: >-
+          {{ evpn_existing_stretches | rejectattr('vlan', 'in',
+             evpn_stretch_additions | default([evpn_requested_stretch]) | map(attribute='vlan') | list) | list }}
+      when:
+        - evpn_add_stretch | default(false) | bool
+        - not (evpn_preflight_complete | default(false) | bool)
+
 - name: Deploy cloud infra (EVPN relay + WireGuard)
   hosts: cloud_infra
   become: true
+  gather_facts: false
+  any_errors_fatal: true
   pre_tasks:
-    # Monitoring uses ansible_facts.services to skip hosts without the image's units.
+    # Full deployment needs platform facts; monitoring also checks image services.
+    - name: Gather platform facts for full deployment
+      ansible.builtin.setup:
+      when: not (evpn_add_stretch | default(false) | bool) and not (evpn_validate_only | default(false) | bool)
     - name: Gather service facts
       ansible.builtin.service_facts:
+      when: not (evpn_add_stretch | default(false) | bool) and not (evpn_validate_only | default(false) | bool)
   roles:
-    - evpn_cloud_infra
-    - evpn_monitoring
+    - role: evpn_cloud_infra
+      when: not (evpn_validate_only | default(false) | bool)
+    - role: evpn_monitoring
+      when: not (evpn_add_stretch | default(false) | bool) and not (evpn_validate_only | default(false) | bool)
 
 - name: Deploy on-prem appliance (EVPN VTEP + VLAN trunk)
   hosts: onprem_appliances
   become: true
+  gather_facts: false
+  any_errors_fatal: true
   pre_tasks:
+    - name: Gather platform facts for full deployment
+      ansible.builtin.setup:
+      when: not (evpn_add_stretch | default(false) | bool) and not (evpn_validate_only | default(false) | bool)
     - name: Gather service facts
       ansible.builtin.service_facts:
+      when: not (evpn_add_stretch | default(false) | bool) and not (evpn_validate_only | default(false) | bool)
   roles:
-    - evpn_onprem_appliance
-    - evpn_monitoring
+    - role: evpn_onprem_appliance
+      when: not (evpn_validate_only | default(false) | bool)
+    - role: evpn_monitoring
+      when: not (evpn_add_stretch | default(false) | bool) and not (evpn_validate_only | default(false) | bool)
 
 - name: Wait for EVPN convergence
   hosts: localhost
@@ -36,9 +90,13 @@
     - name: Wait 30 seconds for BGP EVPN to converge
       ansible.builtin.pause:
         seconds: 30
+      when: not (evpn_validate_only | default(false) | bool)
 
 - name: Health checks
   hosts: cloud_infra:onprem_appliances
   become: true
+  gather_facts: false
+  any_errors_fatal: true
   roles:
-    - evpn_health_check
+    - role: evpn_health_check
+      when: not (evpn_validate_only | default(false) | bool)

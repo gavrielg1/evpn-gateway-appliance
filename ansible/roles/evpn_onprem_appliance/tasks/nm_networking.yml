@@ -10,18 +10,6 @@
 # BEFORE the apply so they fire as the interfaces come up during it: trunk-br's own VLAN
 # membership and the VXLAN neigh_suppress flag (nmstate can express neither).
 
-- name: Deploy neigh_suppress dispatcher
-  ansible.builtin.template:
-    src: nm-dispatch-neigh-suppress.j2
-    dest: /etc/NetworkManager/dispatcher.d/90-ega-neigh-suppress
-    mode: "0755"
-
-- name: Deploy trunk-br self-VLAN dispatcher
-  ansible.builtin.template:
-    src: nm-dispatch-trunk-vlans.j2
-    dest: /etc/NetworkManager/dispatcher.d/90-ega-trunk-vlans
-    mode: "0755"
-
 # ── Ownership: find ega-* profiles no longer desired ────────────
 - name: Seed the desired profile names with the trunk bridge profile
   ansible.builtin.set_fact:
@@ -81,27 +69,153 @@
          | reject('equalto', _evpn_onprem_appliance_trunk_port)
          | reject('equalto', trunk_interface if stretches else '') | list }}
 
-# ── Render + apply ──────────────────────────────────────────────
-- name: Ensure the state directory exists
-  ansible.builtin.file:
-    path: /var/lib/ega
-    state: directory
-    mode: "0700"
+# Additive mode extends trunk tags and shared-bridge access ports without
+# replacing their existing settings; only approved VLAN/VXLAN interfaces render.
+# Missing or conflicting resources for that request can be retried; missing
+# unrelated owned profiles are drift and must be investigated first.
+- name: Validate relevant live ownership before additive networking
+  when: evpn_add_stretch | default(false) | bool
+  vars:
+    _interfaces: "{{ (_evpn_onprem_appliance_state.stdout | from_yaml).interfaces }}"
+    _trunk: "{{ _interfaces | selectattr('name', 'equalto', 'trunk-br') | first }}"
+    _trunk_port: "{{ _trunk.bridge.port | selectattr('name', 'equalto', _evpn_onprem_appliance_trunk_port) | first }}"
+    _baseline: "{{ evpn_existing_stretches | default(stretches | rejectattr('vlan', 'in', _add_vlans) | list) }}"
+    _additions: "{{ evpn_stretch_additions | default([evpn_requested_stretch]) }}"
+    _add_vlans: "{{ _additions | map(attribute='vlan') | list }}"
+    _requested_profiles: >-
+      {{ (_evpn_onprem_appliance_add_interfaces | default([])) | rejectattr('name', 'equalto', 'trunk-br') |
+         map(attribute='profile-name') | list }}
+  block:
+    - name: Retain the existing trunk tags for additive rendering
+      ansible.builtin.set_fact:
+        _evpn_onprem_appliance_trunk_tags: "{{ _trunk_port.vlan['trunk-tags'] }}"
+        _evpn_onprem_appliance_bridge_ports: "{{ _trunk.bridge.port }}"
 
-# Kept (persistent) as the record of the last-applied desired state, for audit/debugging.
-- name: Render the nmstate desired state
-  ansible.builtin.template:
-    src: nmstate.yml.j2
-    dest: /var/lib/ega/nmstate.yaml
-    mode: "0600"
+    - name: Select only the approved additional interfaces
+      ansible.builtin.set_fact:
+        _evpn_onprem_appliance_add_interfaces: "{{ (lookup('ansible.builtin.template', 'nmstate.yml.j2') | from_yaml).interfaces }}"
 
-- name: Apply the nmstate desired state
-  ansible.builtin.command: nmstatectl apply /var/lib/ega/nmstate.yaml
-  changed_when: true
+    - name: Reject missing existing profiles or an unrelated trunk change
+      ansible.builtin.assert:
+        that:
+          - _evpn_onprem_appliance_absent | length == 0
+          - _evpn_onprem_appliance_detach | length == 0
+          - >-
+            _evpn_onprem_appliance_desired_conns |
+            difference((_interfaces | selectattr('profile-name', 'defined') | map(attribute='profile-name') | list) + _requested_profiles) |
+            length == 0
+          - _trunk['profile-name'] | default('') == 'ega-bridge-trunk'
+          - _trunk.type == 'linux-bridge'
+          - _trunk_port.vlan.mode == 'trunk'
+          - >-
+            _baseline | map(attribute='vlan') | list |
+            difference(_trunk.bridge.port | rejectattr('name', 'equalto', _evpn_onprem_appliance_trunk_port) |
+              map(attribute='vlan.tag') | list) | length == 0
+          - >-
+            _baseline | map(attribute='vlan') | list |
+            difference(_evpn_onprem_appliance_trunk_tags | map(attribute='id') | list) | length == 0
+        fail_msg: Add-Stretch requires the existing owned fabric and its unchanged single trunk; it cannot prune or repair unrelated resources.
 
-# nmstate reconciles the devices but cannot manage trunk-br's own (self) VLAN membership, and a modify
-# applies in place without flapping trunk-br — so the dispatcher's on-up hook would miss it. Run the
-# dispatcher directly to reconcile the self VLANs to the desired set now (add new, remove dropped).
-- name: Reconcile trunk-br self VLAN membership
-  ansible.builtin.command: /etc/NetworkManager/dispatcher.d/90-ega-trunk-vlans trunk-br up
-  changed_when: true
+    - name: Preserve existing VXLAN access-port membership on the shared bridge
+      ansible.builtin.assert:
+        that:
+          - item.vlan.mode == 'access'
+          - item.vlan.tag in (stretches | map(attribute='vlan') | list)
+          - item.name == 'vxlan' ~ (10000 + item.vlan.tag) | string
+        fail_msg: An existing VXLAN bridge port has conflicting VLAN membership; Add-Stretch cannot change it.
+      loop: "{{ _trunk.bridge.port | rejectattr('name', 'equalto', _evpn_onprem_appliance_trunk_port) | list }}"
+
+    - name: Require the existing Collection trunk tag representation
+      ansible.builtin.assert:
+        that: _evpn_onprem_appliance_trunk_tags | selectattr('id', 'defined') | list | length == _evpn_onprem_appliance_trunk_tags | length
+        fail_msg: This additive path requires individual VLAN tags; range-based or foreign trunk configuration needs separate qualification.
+
+    - name: Reject an existing requested interface with different ownership or addressing
+      ansible.builtin.assert:
+        that:
+          - _live['profile-name'] | default('') == item['profile-name']
+          - _live.type == item.type
+          - >-
+            item.type != 'vlan' or
+            (_live.vlan.id == item.vlan.id and _live.vlan['base-iface'] == item.vlan['base-iface'] and
+             (_live.ipv4.address | default([]) | map(attribute='ip') | list) ==
+               (item.ipv4.address | map(attribute='ip') | list) and
+             (_live.ipv4.address | default([]) | map(attribute='prefix-length') | list) ==
+               (item.ipv4.address | map(attribute='prefix-length') | list))
+          - >-
+            item.type != 'vxlan' or
+            (_live.vxlan.id == item.vxlan.id and _live.vxlan.local == item.vxlan.local and
+             _live.vxlan['destination-port'] == item.vxlan['destination-port'] and
+             _live.controller | default('') in ['', 'trunk-br'])
+        fail_msg: A requested VLAN/VNI resource already exists with conflicting ownership or settings.
+      vars:
+        _live: "{{ _interfaces | selectattr('name', 'equalto', item.name) | first }}"
+      loop: "{{ _evpn_onprem_appliance_add_interfaces | rejectattr('name', 'equalto', 'trunk-br') | list }}"
+      when: _interfaces | selectattr('name', 'equalto', item.name) | list | length > 0
+
+    - name: Reject a foreign VXLAN using the requested VNI
+      ansible.builtin.assert:
+        that: item.name == 'vxlan' ~ item.vxlan.id | string
+        fail_msg: A foreign VXLAN already uses the requested VNI.
+      loop: "{{ _interfaces | selectattr('type', 'equalto', 'vxlan') | list }}"
+      when: (item.vxlan.id | int - 10000) in _add_vlans
+
+    - name: Reject a foreign VLAN using the requested trunk tag
+      ansible.builtin.assert:
+        that: item.name == 'trunk.' ~ item.vlan.id | string
+        fail_msg: A foreign interface already uses the requested VLAN on trunk-br.
+      loop: "{{ _interfaces | selectattr('type', 'equalto', 'vlan') | list }}"
+      when:
+        - item.vlan.id in _add_vlans
+        - item.vlan['base-iface'] == 'trunk-br'
+
+    - name: Reject requested subnet collisions with other live interface addresses
+      ansible.builtin.assert:
+        that:
+          - not (item.0.1.ip | ansible.utils.ipaddr(item.1.subnet))
+          - not (item.1.subnet | ansible.utils.ipaddr('network') | ansible.utils.ipaddr(_address))
+        fail_msg: The requested stretch overlaps another live host interface.
+      vars:
+        _address: "{{ item.0.1.ip }}/{{ item.0.1['prefix-length'] }}"
+      loop: "{{ (_interfaces | subelements('ipv4.address', skip_missing=true)) | product(_additions) | list }}"
+      when: item.0.0.name != 'trunk.' ~ item.1.vlan | string
+
+- name: Apply the existing networking tasks only during approved execution
+  when: not (evpn_validate_only | default(false) | bool)
+  block:
+    - name: Deploy neigh_suppress dispatcher
+      ansible.builtin.template:
+        src: nm-dispatch-neigh-suppress.j2
+        dest: /etc/NetworkManager/dispatcher.d/90-ega-neigh-suppress
+        mode: "0755"
+
+    - name: Deploy trunk-br self-VLAN dispatcher
+      ansible.builtin.template:
+        src: nm-dispatch-trunk-vlans.j2
+        dest: /etc/NetworkManager/dispatcher.d/90-ega-trunk-vlans
+        mode: "0755"
+
+    # ── Render + apply ──────────────────────────────────────────────
+    - name: Ensure the state directory exists
+      ansible.builtin.file:
+        path: /var/lib/ega
+        state: directory
+        mode: "0700"
+
+    # Kept (persistent) as the record of the last-applied desired state, for audit/debugging.
+    - name: Render the nmstate desired state
+      ansible.builtin.template:
+        src: nmstate.yml.j2
+        dest: /var/lib/ega/nmstate.yaml
+        mode: "0600"
+
+    - name: Apply the nmstate desired state
+      ansible.builtin.command: nmstatectl apply /var/lib/ega/nmstate.yaml
+      changed_when: true
+
+    # nmstate reconciles the devices but cannot manage trunk-br's own (self) VLAN membership, and a modify
+    # applies in place without flapping trunk-br — so the dispatcher's on-up hook would miss it. Run the
+    # dispatcher directly to reconcile the self VLANs to the desired set now (add new, remove dropped).
+    - name: Reconcile trunk-br self VLAN membership
+      ansible.builtin.command: /etc/NetworkManager/dispatcher.d/90-ega-trunk-vlans trunk-br up
+      changed_when: true

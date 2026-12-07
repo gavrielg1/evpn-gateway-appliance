@@ -12,14 +12,18 @@ tarball=$1
 files=$(tar tzf "$tarball")
 
 # Keep in sync with build_ignore in galaxy.yml.
-allowed='^(MANIFEST\.json|FILES\.json|README\.md|LICENSE|galaxy\.yml|bindep\.txt|requirements\.txt|meta/|roles/|plugins/|playbooks/|docs/|changelogs/|tests/$|tests/sanity/)'
+allowed='^(MANIFEST\.json|FILES\.json|README\.md|LICENSE|galaxy\.yml|bindep\.txt|requirements\.txt|aap/|meta/|roles/|plugins/|playbooks/|docs/|changelogs/|tests/$|tests/sanity/)'
 
 if grep -Ev "$allowed" <<<"$files"; then
   echo "error: unapproved paths in tarball (see above)" >&2
   exit 1
 fi
 
-for need in meta/runtime.yml README.md; do
+for need in meta/runtime.yml README.md aap/README.md aap/OPERATIONS.md \
+  aap/configure.yml aap/requirements.yml aap/vars/user_inputs.yml aap/vars/lifecycle.yml \
+  aap/tasks/inventory-local.yml aap/tasks/add-stretch.yml aap/tasks/execution-context.yml \
+  aap/tasks/scm.yml aap/tasks/workload-peers.yml aap/playbooks/deploy.yml aap/playbooks/health-check.yml \
+  aap/playbooks/sync-inventory.yml aap/playbooks/validate-targets.yml; do
   grep -qx "$need" <<<"$files" || { echo "error: missing required $need" >&2; exit 1; }
 done
 

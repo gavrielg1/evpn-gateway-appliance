@@ -10,14 +10,15 @@
 # Two things nmstate cannot express, handled by dispatchers: trunk-br's own VLAN membership
 # and the VXLAN neigh_suppress flag.
 #
-# The desired state is a pure function of `stretches`: with none, the present body is suppressed and only
+# Full deployment renders `stretches`; additive mode keeps observed bridge ports/settings
+# and adds only approved VLAN/VXLAN resources. With no stretches the present body is suppressed and only
 # the two companion lists render. _evpn_onprem_appliance_detach lists interfaces enslaved to trunk-br other than the desired
 # trunk; each is detached with controller: "" so nmstate clears the controller from its (foreign, non-ega)
 # profile and persists it. This handles swapping the trunk (detach the old one) and teardown (no desired
 # trunk, so detach all). _evpn_onprem_appliance_absent lists ega-* interfaces no longer desired, marked absent.
 interfaces:
 {% if stretches | length > 0 %}
-{% if _evpn_onprem_appliance_multihoming %}
+{% if _evpn_onprem_appliance_multihoming and not (evpn_add_stretch | default(false)) %}
   - name: {{ trunk_interface }}
     type: ethernet
     state: up
@@ -40,15 +41,33 @@ interfaces:
         - {{ trunk_interface }}
 {% endif %}
   - name: trunk-br
+{% if not (evpn_add_stretch | default(false)) %}
     type: linux-bridge
     state: up
     profile-name: ega-bridge-trunk
     ipv4: {enabled: false}
     ipv6: {enabled: false}
+{% endif %}
     bridge:
+{% if not (evpn_add_stretch | default(false)) %}
       options:
         stp: {enabled: false}
+{% endif %}
       port:
+{% if evpn_add_stretch | default(false) %}
+{% set tags = namespace(items=_evpn_onprem_appliance_trunk_tags | list) %}
+{% for s in evpn_stretch_additions | default([evpn_requested_stretch]) %}
+{% if s.vlan not in (_evpn_onprem_appliance_trunk_tags | map(attribute='id') | list) %}
+{% set tags.items = tags.items + [{'id': s.vlan}] %}
+{% endif %}
+{% endfor %}
+{% for port in _evpn_onprem_appliance_bridge_ports %}
+{% if port.name == _evpn_onprem_appliance_trunk_port %}
+{% set port = port | combine({'vlan': port.vlan | combine({'trunk-tags': tags.items})}) %}
+{% endif %}
+        - {{ port | to_json }}
+{% endfor %}
+{% else %}
         - name: {{ _evpn_onprem_appliance_trunk_port }}
           vlan:
             mode: trunk
@@ -56,13 +75,16 @@ interfaces:
 {% for s in stretches %}
               - id: {{ s.vlan }}
 {% endfor %}
-{% for s in stretches %}
+{% endif %}
+{% for s in (evpn_stretch_additions | default([evpn_requested_stretch]) if evpn_add_stretch | default(false) else stretches) %}
+{% if not (evpn_add_stretch | default(false)) or ('vxlan' ~ (10000 + s.vlan)) not in (_evpn_onprem_appliance_bridge_ports | map(attribute='name') | list) %}
         - name: vxlan{{ 10000 + s.vlan }}
           vlan:
             mode: access
             tag: {{ s.vlan }}
+{% endif %}
 {% endfor %}
-{% for s in stretches %}
+{% for s in (evpn_stretch_additions | default([evpn_requested_stretch]) if evpn_add_stretch | default(false) else stretches) %}
 {% set vni = 10000 + s.vlan %}
   - name: trunk.{{ s.vlan }}
     type: vlan

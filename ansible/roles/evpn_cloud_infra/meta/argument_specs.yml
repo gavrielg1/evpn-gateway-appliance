@@ -9,6 +9,20 @@ argument_specs:
         end-to-end.
       - Workload peers are read from the cloud_workload inventory group.
     options: &role_options
+      evpn_add_stretch:
+        type: bool
+        default: false
+        description: >-
+          Additive-only deployment selected by the shared deploy playbook.
+          Requires a complete target and evpn_requested_stretch. SCM may also
+          supply evpn_stretch_additions for independently reviewed pending additions.
+      evpn_stretch_additions:
+        type: list
+        elements: dict
+        description: >-
+          Reviewed additions using the existing stretches schema. When omitted,
+          additive mode uses only evpn_requested_stretch. All additions must be
+          present in the complete target and pass the same preservation checks.
       frr_kubernetes_namespace:
         type: str
         default: openshift-frr-k8s
@@ -99,6 +113,26 @@ argument_specs:
           cloud_gateway:
             type: str
             description: Gateway IP on the cloud workload side for this stretch. Part of the shared playbook configuration model; not used by this role.
+  discover_peers:
+    short_description: Observe frr-k8s workload peers, optionally without populating job-local inventory.
+    options:
+      evpn_peer_observation_only:
+        type: bool
+        default: false
+        description: >-
+          Return normalized nonsecret peer/source facts without add_host.
+          Uses native Kubernetes authentication without extra connection probes.
+          Returns peer names/addresses and namespace/selector settings for
+          approval comparison. Default callers populate cloud_workload for
+          ordinary deploy and health playbooks.
+      frr_kubernetes_namespace:
+        type: str
+        default: openshift-frr-k8s
+        description: Namespace searched for running frr-k8s pods.
+      frr_kubernetes_label:
+        type: str
+        default: app=frr-k8s
+        description: Label selector matching frr-k8s pods.
   validate:
     short_description: Validate the infra relay inputs without changing the host.
     description:

@@ -15,6 +15,7 @@
 - name: Generate/load WireGuard keys
   ansible.builtin.include_tasks: wireguard_keys.yml
   when: tunnel.type == 'wireguard'
+        and not (evpn_add_stretch | default(false) | bool)
 
 - name: Install packages (skipped on bootc images)
   ansible.builtin.dnf:
@@ -22,7 +23,8 @@
       {{ ['podman', 'tcpdump', 'traceroute', 'mtr', 'bind-utils']
          + (['wireguard-tools'] if tunnel.type == 'wireguard' else []) }}
     state: present
-  when: ansible_facts.pkg_mgr in ['dnf', 'dnf5', 'yum']
+  when: not (evpn_add_stretch | default(false) | bool)
+        and ansible_facts.pkg_mgr in ['dnf', 'dnf5', 'yum']
 
 - name: Enable IP forwarding
   ansible.posix.sysctl:
@@ -33,6 +35,7 @@
   loop:
     - net.ipv4.ip_forward
     - net.ipv4.conf.all.forwarding
+  when: not (evpn_add_stretch | default(false) | bool)
 
 - name: Deploy WireGuard server config
   no_log: true
@@ -42,14 +45,20 @@
     dest: /etc/wireguard/wg0.conf
     mode: "0600"
   notify: Restart WireGuard
-  when: tunnel.type == 'wireguard'
+  when: tunnel.type == 'wireguard' and not (evpn_add_stretch | default(false) | bool)
 
 - name: Enable and start WireGuard
   ansible.builtin.systemd:
     name: wg-quick@wg0
     state: started
     enabled: true
-  when: tunnel.type == 'wireguard'
+  when: tunnel.type == 'wireguard' and not (evpn_add_stretch | default(false) | bool)
+
+# Additive mode updates only the existing peer's AllowedIPs, retaining keys,
+# interface/service state and all other WireGuard configuration.
+- name: Extend the existing WireGuard peer without restarting its interface
+  ansible.builtin.include_tasks: add_stretch_wireguard.yml
+  when: evpn_add_stretch | default(false) | bool
 
 - name: Clean up any stale VXLAN/bridge interfaces
   ansible.builtin.shell: |
@@ -58,12 +67,16 @@
       ip link del "$iface" 2>/dev/null || true
     done
   changed_when: false
+  when: not (evpn_add_stretch | default(false) | bool)
 
 - name: Reconcile FRR configuration
   ansible.builtin.include_role:
     name: evpn_frr
   vars:
     evpn_frr_config_template: frr-infra-relay.conf.j2
+  # The relay configuration has no per-stretch content; preservation already
+  # proved all of its BGP/peer settings unchanged.
+  when: not (evpn_add_stretch | default(false) | bool)
 
 - name: Flush handlers
   ansible.builtin.meta: flush_handlers

@@ -8,6 +8,20 @@ argument_specs:
         the VLAN trunk on a physical interface, per-stretch VXLAN interfaces
         and bridges, and FRR configured as the on-prem VTEP.
     options: &role_options
+      evpn_add_stretch:
+        type: bool
+        default: false
+        description: >-
+          Additive-only deployment selected by the shared deploy playbook.
+          Requires a complete target and evpn_requested_stretch. SCM may also
+          supply evpn_stretch_additions for independently reviewed pending additions.
+      evpn_stretch_additions:
+        type: list
+        elements: dict
+        description: >-
+          Reviewed additions using the existing stretches schema. When omitted,
+          additive mode uses only evpn_requested_stretch. All additions must be
+          present in the complete target and pass the same preservation checks.
       infra_relay_host:
         type: str
         required: true

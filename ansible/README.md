@@ -19,6 +19,12 @@ galaxy.yml, meta/runtime.yml        Collection identity and metadata
 requirements.txt, bindep.txt        Control-node Python / system dependencies
 LICENSE                             Apache-2.0
 meta/execution-environment.yml      Execution-environment dependency pointers
+aap/                               Published AAP administration and thin job adapters
+├── configure.yml                  Configure native templates, workflow, RBAC and schedule
+├── requirements.yml               Separate administrator Collection dependencies
+├── vars/                          Consumer inputs and lifecycle resource definitions
+├── tasks/                         Native inventory import
+└── playbooks/                     Scope/survey adapters calling canonical playbooks
 roles/
 ├── evpn_onprem_appliance/          On-prem: VLAN trunk, VXLAN, FRR VTEP
 ├── evpn_cloud_infra/               Infra VPC: WireGuard server, FRR relay
@@ -239,3 +245,22 @@ root. Changes that add major functionality must add tests to the Molecule
 
 Apache-2.0; see [LICENSE](LICENSE). Contributors follow the
 [Ansible Code of Conduct](https://docs.ansible.com/ansible/latest/community/code_of_conduct.html).
+
+## AAP configuration with a user-supplied EE
+
+The published Collection includes administration playbooks under [aap/](aap/README.md).
+They follow the same Collection version and release pipeline and describe
+BYOI resource references, native Deploy approval, separate RBAC, health scheduling
+and Container Group execution requirements. Deploy, additive-safe Add-Stretch
+and canonical Health-Check are exposed. Add-Stretch uses the existing Deploy
+playbook with additive conditions and native AAP inventory writeback; see [the operation guide](aap/OPERATIONS.md#add-stretch-survey-and-safe-operation). The end user supplies and registers a compatible EE containing the
+reviewed Collection and its runtime dependencies. This delivery provides no EE
+image or image-build recipe; the runtime contract and safe inspection commands
+are in [the AAP guide](aap/README.md#user-supplied-execution-environment).
+Collection dependency metadata remains in `galaxy.yml`, `meta/execution-environment.yml`,
+`requirements.txt` and `bindep.txt` for consumer-managed EE builds.
+Installing the Collection does not create AAP resources. An administrator runs
+`aap/configure.yml` explicitly using its separate `aap/requirements.yml`
+dependencies; see [bootstrap instructions](aap/README.md#configure-through-platform-gateway).
+Use the [operations guide](aap/OPERATIONS.md) for Deploy, Add-Stretch, Health-Check,
+approvals and retry behavior.

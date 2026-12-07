@@ -1,0 +1,8 @@
+---
+# Only the execution scope is adapted for AAP. The Collection owns every health
+# observation, assertion and failure; no mutation or deployment survey is involved.
+- name: Reject empty or ambiguous AAP health targets
+  ansible.builtin.import_playbook: validate-targets.yml
+
+- name: Invoke the canonical Collection health check
+  ansible.builtin.import_playbook: ../../playbooks/health-check.yml

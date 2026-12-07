@@ -1,0 +1,140 @@
+---
+# Launch native Controller synchronization jobs, never clone or parse Git here.
+# The calling job holds the shared single-job execution capacity while waiting.
+- name: Read the configured inventory source and its Project
+  ansible.builtin.uri:
+    url: "{{ _cac_api }}/inventory_sources/{{ cac_inventory_source_id }}/"
+    headers: &scm_auth
+      Authorization: "Bearer {{ lookup('ansible.builtin.env', 'CONTROLLER_OAUTH_TOKEN') }}"
+    unredirected_headers: [Authorization]
+    validate_certs: true
+    return_content: true
+  register: _cac_scm_source
+  no_log: true
+
+- name: Require the reviewed source binding without automatic competing updates
+  ansible.builtin.assert:
+    that:
+      - _cac_scm_source.json.source == 'scm'
+      - _cac_scm_source.json.source_project == cac_inventory_project_id | int
+      - not _cac_scm_source.json.update_on_launch
+      - _cac_scm_source.json.overwrite
+      - _cac_scm_source.json.overwrite_vars
+    fail_msg: Keep the SCM source fixed, enable Overwrite/Overwrite variables and disable launch-time updates.
+
+- name: Read the inventory Project policy before synchronization
+  ansible.builtin.uri:
+    url: "{{ _cac_api }}/projects/{{ cac_inventory_project_id }}/"
+    headers: *scm_auth
+    unredirected_headers: [Authorization]
+    validate_certs: true
+    return_content: true
+  register: _cac_scm_project
+  no_log: true
+
+- name: Require the configured repository and protected branch selector
+  ansible.builtin.assert:
+    that:
+      - _cac_scm_project.json.scm_url == cac_inventory_repository
+      - _cac_scm_project.json.scm_branch == cac_inventory_branch
+      - not _cac_scm_project.json.allow_override
+      - not _cac_scm_project.json.scm_update_on_launch
+    fail_msg: Inventory repository/ref changed; review and reapply configuration before running workflows.
+  no_log: true
+
+# Re-resolve the protected branch even at execution time: a cached Project SHA
+# cannot establish that an approval is still current after a new commit lands.
+- name: Synchronize the inventory Project using its native SCM credential
+  ansible.builtin.uri:
+    url: "{{ _cac_api }}/projects/{{ cac_inventory_project_id }}/update/"
+    method: POST
+    body_format: json
+    body: {}
+    headers: *scm_auth
+    unredirected_headers: [Authorization]
+    validate_certs: true
+    status_code: 202
+  register: _cac_project_update
+  changed_when: true
+  no_log: true
+
+- name: Wait for native Project synchronization
+  ansible.builtin.uri:
+    url: "{{ _cac_api }}/project_updates/{{ _cac_project_update.json.id }}/"
+    headers: *scm_auth
+    unredirected_headers: [Authorization]
+    validate_certs: true
+    return_content: true
+  register: _cac_project_result
+  until: _cac_project_result.json.status in ['successful', 'failed', 'error', 'canceled']
+  retries: 120
+  delay: 2
+  no_log: true
+
+- name: Require a successful exact Project revision
+  ansible.builtin.assert:
+    that:
+      - _cac_project_result.json.status == 'successful'
+      - _cac_project_result.json.scm_revision is match('^[0-9a-f]{40}$')
+    fail_msg: Native inventory Project synchronization failed; inspect its update job.
+
+# Only the dedicated sync job changes inventory. It finishes before preflight is
+# launched, so AAP gives preflight a fresh native inventory snapshot.
+- name: Update the native Inventory Source before preflight
+  when: cac_scm_action == 'sync'
+  block:
+    - name: Launch the configured native inventory synchronization
+      ansible.builtin.uri:
+        url: "{{ _cac_api }}/inventory_sources/{{ cac_inventory_source_id }}/update/"
+        method: POST
+        body_format: json
+        body: {}
+        headers: *scm_auth
+        unredirected_headers: [Authorization]
+        validate_certs: true
+        status_code: 202
+      register: _cac_source_update
+      changed_when: true
+      no_log: true
+
+    - name: Wait for native inventory synchronization
+      ansible.builtin.uri:
+        url: "{{ _cac_api }}/inventory_updates/{{ _cac_source_update.json.id }}/"
+        headers: *scm_auth
+        unredirected_headers: [Authorization]
+        validate_certs: true
+        return_content: true
+      register: _cac_source_result
+      until: _cac_source_result.json.status in ['successful', 'failed', 'error', 'canceled']
+      retries: 120
+      delay: 2
+      no_log: true
+
+    - name: Require the inventory update to use the resolved Project revision
+      ansible.builtin.assert:
+        that:
+          - _cac_source_result.json.status == 'successful'
+          - _cac_source_result.json.scm_revision == _cac_project_result.json.scm_revision
+        fail_msg: Inventory synchronization failed or raced with a Project update; relaunch against the current reviewed state.
+
+- name: Read the newest inventory update without accepting an older successful job
+  ansible.builtin.uri:
+    url: "{{ _cac_api }}/inventory_updates/?inventory_source={{ cac_inventory_source_id }}&order_by=-id&page_size=1"
+    headers: *scm_auth
+    unredirected_headers: [Authorization]
+    validate_certs: true
+    return_content: true
+  register: _cac_latest_source
+  no_log: true
+
+- name: Reject unsynchronized or advanced desired state before approval or mutation
+  ansible.builtin.assert:
+    that:
+      - _cac_latest_source.json.results | length == 1
+      - _cac_latest_source.json.results[0].status == 'successful'
+      - _cac_latest_source.json.results[0].scm_revision == _cac_project_result.json.scm_revision
+    fail_msg: The authoritative branch advanced or inventory is unsynchronized; relaunch synchronization, validation and approval.
+
+- name: Retain the exact nonsecret inventory revision
+  ansible.builtin.set_fact:
+    _cac_inventory_revision: "{{ _cac_project_result.json.scm_revision }}"

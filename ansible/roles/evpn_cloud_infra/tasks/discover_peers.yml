@@ -1,6 +1,7 @@
 ---
 # Read running frr-k8s pods on the controller (the relay has no kubeconfig);
-# runs only when the cloud_workload group is empty, so peers can also be set in inventory.
+# Normal callers populate job-local inventory. Governed callers can observe the
+# same source without merging hosts, then compare it with approved evidence.
 - name: Get running frr-k8s pods
   kubernetes.core.k8s_info:
     api_version: v1
@@ -22,11 +23,47 @@
       with selector {{ frr_kubernetes_label | default('app=frr-k8s') }};
       record the workload peers in the cloud_workload inventory group instead.
 
+- name: Initialize nonsecret peer observations
+  ansible.builtin.set_fact:
+    _evpn_cloud_infra_observed_workload_peers: []
+    _evpn_cloud_infra_workload_peer_source:
+      mode: discovery
+      namespace: "{{ frr_kubernetes_namespace | default('openshift-frr-k8s') }}"
+      label: "{{ frr_kubernetes_label | default('app=frr-k8s') }}"
+      field: status.phase=Running
+
+- name: Require usable node identities without gateway collisions
+  ansible.builtin.assert:
+    that:
+      - item.spec.nodeName is string and item.spec.nodeName | trim | length > 0
+      - item.status.hostIP is string and item.status.hostIP | trim | length > 0
+      - item.spec.nodeName not in groups.get('cloud_infra', []) + groups.get('onprem_appliances', [])
+    fail_msg: Workload discovery requires node names and private addresses distinct from gateway inventory identities.
+  loop: "{{ _evpn_cloud_infra_frr_pods.resources }}"
+  no_log: true
+
+- name: Normalize unique node observations without changing inventory
+  ansible.builtin.set_fact:
+    _evpn_cloud_infra_observed_workload_peers: >-
+      {{ (_evpn_cloud_infra_observed_workload_peers + [{'name': item.spec.nodeName, 'private_ip': item.status.hostIP}]) |
+         unique | sort(attribute='name') }}
+  loop: "{{ _evpn_cloud_infra_frr_pods.resources }}"
+  no_log: true
+
+- name: Reject conflicting addresses for the same workload node
+  ansible.builtin.assert:
+    that: _evpn_cloud_infra_observed_workload_peers | map(attribute='name') | unique | length == _evpn_cloud_infra_observed_workload_peers | length
+    fail_msg: Running frr-k8s pods disagree about a node address; retry after discovery stabilizes.
+
 - name: Populate cloud_workload from frr-k8s nodes
   ansible.builtin.add_host:
-    name: "{{ item.spec.nodeName }}"
+    name: "{{ item.name }}"
     groups: cloud_workload
-    private_ip: "{{ item.status.hostIP }}"
-  loop: "{{ _evpn_cloud_infra_frr_pods.resources }}"
+    private_ip: "{{ item.private_ip }}"
+  # Discovery changes only this job's in-memory inventory, never managed systems.
+  # Report it as an observation so standalone health retains a no-change recap.
+  changed_when: false
+  loop: "{{ _evpn_cloud_infra_observed_workload_peers }}"
+  when: not (evpn_peer_observation_only | default(false) | bool)
   loop_control:
-    label: "{{ item.spec.nodeName }}"
+    label: "{{ item.name }}"

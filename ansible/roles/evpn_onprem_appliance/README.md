@@ -80,3 +80,17 @@ yielding ESI `03:02:65:67:61:00:01:00:00:01`. The anycast SVI MAC is
 Use direct-connect with a unique `tunnel.onprem_ip` and `bgp.onprem_asn` on
 each host. The role discovers the uplink from the route to `tunnel.cloud_ip`.
 The relay derives the appliance neighbors from inventory and enables BFD.
+
+## Additive deployment
+
+The shared Collection Deploy playbook supports `evpn_add_stretch: true` with a
+complete `stretches` target and `evpn_requested_stretch`. An optional
+`evpn_stretch_additions` list includes independent reviewed pending additions
+from SCM; otherwise only the survey addition is applied. It validates relevant
+live ownership before changing hosts, skips destructive cleanup and preserves
+existing stretches. `evpn_validate_only: true` runs the same path read-only for
+native AAP preflight. The existing fabric must use the shared VLAN-aware
+`trunk-br` datapath; additive mode cannot migrate legacy per-VNI bridges or repair
+unrelated drift. Full deployment retains its normal reconciliation behavior.
+See [the Add-Stretch guide](../../aap/OPERATIONS.md#add-stretch-survey-and-safe-operation)
+for native inventory ownership, approval, survey inputs and retry behavior.

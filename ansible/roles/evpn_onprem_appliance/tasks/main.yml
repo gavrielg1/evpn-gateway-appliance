@@ -11,7 +11,7 @@
   ansible.builtin.include_role:
     name: evpn_cloud_infra
     tasks_from: wireguard_keys
-  when: tunnel.type == 'wireguard'
+  when: tunnel.type == 'wireguard' and not (evpn_add_stretch | default(false) | bool)
 
 - name: Install packages (skipped on bootc images)
   ansible.builtin.dnf:
@@ -19,7 +19,8 @@
       {{ ['podman', 'tcpdump', 'traceroute', 'mtr', 'bind-utils', 'nmstate']
          + (['wireguard-tools'] if tunnel.type == 'wireguard' else []) }}
     state: present
-  when: ansible_facts.pkg_mgr in ['dnf', 'dnf5', 'yum']
+  when: not (evpn_add_stretch | default(false) | bool)
+        and ansible_facts.pkg_mgr in ['dnf', 'dnf5', 'yum']
 
 - name: Enable IP forwarding
   ansible.posix.sysctl:
@@ -30,6 +31,7 @@
   loop:
     - net.ipv4.ip_forward
     - net.ipv4.conf.all.forwarding
+  when: not (evpn_add_stretch | default(false) | bool)
 
 - name: Deploy WireGuard client config
   no_log: true
@@ -39,14 +41,14 @@
     dest: /etc/wireguard/wg0.conf
     mode: "0600"
   notify: Restart WireGuard
-  when: tunnel.type == 'wireguard'
+  when: tunnel.type == 'wireguard' and not (evpn_add_stretch | default(false) | bool)
 
 - name: Enable and start WireGuard
   ansible.builtin.systemd:
     name: wg-quick@wg0
     state: started
     enabled: true
-  when: tunnel.type == 'wireguard'
+  when: tunnel.type == 'wireguard' and not (evpn_add_stretch | default(false) | bool)
 
 # ── On-prem networking (nmstate) ────────────────────────────────
 - name: Configure on-prem networking

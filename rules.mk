@@ -11,7 +11,7 @@ verify: check
 # public-safety scan, the repo-wide yaml, Markdown, python, shell and container-file lint, and the
 # Ansible collection and monitoring checks.
 .PHONY: check
-check: check-corpus check-public check-yaml check-markdown check-python check-shell check-dockerfiles check-ansible check-monitoring
+check: check-corpus check-public check-yaml check-markdown check-python check-shell check-dockerfiles check-ansible check-cac check-monitoring
 
 # Planning-docs corpus integrity: link + anchor + pin resolution and public-safe
 # over the plans/ docs (check-all.sh bundles them).
@@ -116,6 +116,12 @@ ANSIBLE_SMOKE_DIR := /tmp/ega-collections
 .PHONY: check-ansible
 # Sanity needs the virtualenvs primed in the CI image, so host runs (USE_IMAGE=0) skip it.
 check-ansible: check-ansible-lint check-ansible-syntax check-ansible-build check-ansible-install $(if $(EGA_IN_CI_IMAGE),check-ansible-sanity)
+
+# Offline AAP contracts: synthetic API/product boundaries, no cluster credentials.
+# pytest is already pinned in Dockerfile.ci; do not create caches in the source tree.
+.PHONY: check-cac
+check-cac:
+	PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -p no:cacheprovider test/cac/test_configuration.py
 
 .PHONY: check-ansible-lint
 check-ansible-lint:

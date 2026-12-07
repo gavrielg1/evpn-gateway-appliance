@@ -1,38 +1,43 @@
 ---
-- name: Create the FRR candidate directory
-  ansible.builtin.file:
-    path: /etc/frr/desired
-    state: directory
-    mode: "0755"
+# An additive operation has already verified a healthy deployed fabric. Keep
+# service/bootstrap settings untouched; only reconcile the complete FRR target.
+- name: Initialize FRR paths and service for full deployment
+  when: not (evpn_add_stretch | default(false) | bool)
+  block:
+    - name: Create the FRR candidate directory
+      ansible.builtin.file:
+        path: /etc/frr/desired
+        state: directory
+        mode: "0755"
 
-- name: Seed the FRR daemon selection if it is missing
-  ansible.builtin.copy:
-    dest: /etc/frr/daemons
-    content: |
-      bgpd=yes
-      bfdd=yes
-      zebra_options="--graceful_restart"
-    mode: "0644"
-    force: false
+    - name: Seed the FRR daemon selection if it is missing
+      ansible.builtin.copy:
+        dest: /etc/frr/daemons
+        content: |
+          bgpd=yes
+          bfdd=yes
+          zebra_options="--graceful_restart"
+        mode: "0644"
+        force: false
 
-- name: Enable integrated FRR configuration
-  ansible.builtin.copy:
-    dest: /etc/frr/vtysh.conf
-    content: "service integrated-vtysh-config\n"
-    mode: "0644"
+    - name: Enable integrated FRR configuration
+      ansible.builtin.copy:
+        dest: /etc/frr/vtysh.conf
+        content: "service integrated-vtysh-config\n"
+        mode: "0644"
 
-- name: Seed a minimal startup configuration if it is missing
-  ansible.builtin.copy:
-    src: empty.conf
-    dest: /etc/frr/frr.conf
-    force: false
-    mode: "0644"
+    - name: Seed a minimal startup configuration if it is missing
+      ansible.builtin.copy:
+        src: empty.conf
+        dest: /etc/frr/frr.conf
+        force: false
+        mode: "0644"
 
-- name: Start the FRR service
-  ansible.builtin.systemd:
-    name: frr-container.service
-    state: started
-    enabled: true
+    - name: Start the FRR service
+      ansible.builtin.systemd:
+        name: frr-container.service
+        state: started
+        enabled: true
 
 - name: Wait for the FRR BGP daemon
   ansible.builtin.command:
@@ -43,20 +48,107 @@
   delay: 1
   changed_when: false
 
-- name: Render the desired FRR configuration
-  ansible.builtin.template:
-    src: "{{ [ansible_parent_role_paths[0] | default(role_path), 'templates', evpn_frr_config_template] | path_join }}"
-    dest: /etc/frr/desired/frr.conf
-    mode: "0644"
+# Only approved additional VNIs are ensured in additive mode. The full template remains
+# the normal deployment path; no generic configuration-diff parser is needed.
+- name: Validate additive BGP ownership and existing VNI definitions
+  when: evpn_add_stretch | default(false) | bool
+  vars:
+    _evpn_add_vlans: "{{ evpn_stretch_additions | default([evpn_requested_stretch]) | map(attribute='vlan') | list }}"
+  block:
+    - name: Read the running FRR configuration without changing it
+      ansible.builtin.command:
+        argv: [podman, exec, frr, vtysh, -c, show running-config]
+      register: _evpn_frr_running
+      changed_when: false
+      no_log: true
 
-- name: Check the candidate against running FRR
-  ansible.builtin.command:
-    argv: [podman, exec, frr, /usr/lib/frr/frr-reload.py, --test, /etc/frr/desired/frr.conf]
-  changed_when: false
+    - name: Require the existing BGP identity and relay peer
+      ansible.builtin.assert:
+        that:
+          - "('router bgp ' ~ bgp.onprem_asn | string) in _evpn_frr_running.stdout_lines"
+          - "(' bgp router-id ' ~ tunnel.onprem_ip) in _evpn_frr_running.stdout_lines"
+          - "(' neighbor ' ~ tunnel.cloud_ip ~ ' remote-as ' ~ bgp.infra_asn | string) in _evpn_frr_running.stdout_lines"
+        fail_msg: Add-Stretch cannot change an existing BGP identity or peer; investigate relevant configuration drift.
 
-# FRR owns the live delta and the startup file. Always apply so a retry can
-# reconcile partial changes even when the desired file is unchanged.
-- name: Reload and save the desired FRR configuration
-  ansible.builtin.command:
-    argv: [podman, exec, frr, /usr/lib/frr/frr-reload.py, --reload, --overwrite, /etc/frr/desired/frr.conf]
-  changed_when: true
+    - name: Preserve existing per-VNI route distinguishers and route targets
+      ansible.builtin.assert:
+        that:
+          - _block | length > 0 or item.vlan in _evpn_add_vlans
+          - >-
+            _block | length == 0 or
+            (_block[0] | regex_findall('(?m)^\s+rd (.+)$')) == [tunnel.onprem_ip ~ ':' ~ (_vni | string)] or
+            (item.vlan in _evpn_add_vlans and (_block[0] | regex_findall('(?m)^\s+rd (.+)$')) | length == 0)
+          - >-
+            _block | length == 0 or
+            ((_imports | difference(_expected_imports) | length == 0) and
+             (item.vlan in _evpn_add_vlans or _imports | sort == _expected_imports | sort))
+          - >-
+            _block | length == 0 or
+            ((_exports | difference([bgp.onprem_asn ~ ':' ~ _vni]) | length == 0) and
+             (item.vlan in _evpn_add_vlans or _exports == [bgp.onprem_asn ~ ':' ~ _vni]))
+          - >-
+            _block | length == 0 or item.vlan in _evpn_add_vlans or
+            (_block[0] | regex_findall('(?m)^\s+advertise-svi-ip$') | length) == 1
+          - >-
+            _block | length == 0 or item.vlan not in _evpn_add_vlans or
+            ((_evpn_onprem_appliance_state.stdout | from_yaml).interfaces |
+             selectattr('profile-name', 'defined') |
+             selectattr('profile-name', 'equalto', 'ega-vlan-' ~ item.vlan) | list | length) == 1
+        fail_msg: An existing VNI has missing or conflicting settings; the addition cannot overwrite it.
+      vars:
+        _vni: "{{ 10000 + item.vlan }}"
+        _imports: "{{ (_block | first | default('')) | regex_findall('(?m)^\\s+route-target (?:import|both) (.+)$') }}"
+        _exports: "{{ (_block | first | default('')) | regex_findall('(?m)^\\s+route-target (?:export|both) (.+)$') }}"
+        _expected_imports: >-
+          {{ (groups['onprem_appliances'] | map('extract', hostvars, ['bgp', 'onprem_asn']) |
+              map('int') | unique | map('string') | map('regex_replace', '$', ':' ~ _vni) | list)
+             + [bgp.workload_asn ~ ':' ~ _vni] }}
+        _block: >-
+          {{ _evpn_frr_running.stdout | regex_findall('(?ms)^  vni ' ~ _vni ~ '\n(.*?)^  exit-vni') }}
+      loop: "{{ stretches }}"
+
+- name: Reconcile FRR only during approved execution
+  when: not (evpn_validate_only | default(false) | bool)
+  block:
+    - name: Render the desired FRR configuration
+      ansible.builtin.template:
+        src: "{{ [ansible_parent_role_paths[0] | default(role_path), 'templates', evpn_frr_config_template] | path_join }}"
+        dest: /etc/frr/desired/frr.conf
+        mode: "0644"
+
+    - name: Check the candidate against running FRR
+      ansible.builtin.command:
+        argv: [podman, exec, frr, /usr/lib/frr/frr-reload.py, --test, /etc/frr/desired/frr.conf]
+      changed_when: false
+      when: not (evpn_add_stretch | default(false) | bool)
+
+    # FRR owns the live delta and the startup file. Always apply so a retry can
+    # reconcile partial changes even when the desired file is unchanged.
+    - name: Reload and save the desired FRR configuration
+      ansible.builtin.command:
+        argv: [podman, exec, frr, /usr/lib/frr/frr-reload.py, --reload, --overwrite, /etc/frr/desired/frr.conf]
+      changed_when: true
+      when: not (evpn_add_stretch | default(false) | bool)
+
+    # Native FRR commands converge on the same VNI settings. Always save them:
+    # a prior run may have reached live configuration but stopped before saving.
+    - name: Render only the approved additive VNI commands
+      ansible.builtin.set_fact:
+        _evpn_frr_fragment: >-
+          {{ lookup('ansible.builtin.template', ansible_parent_role_paths[0] ~ '/templates/' ~ evpn_frr_config_template,
+               template_vars={'_evpn_frr_additions': evpn_stretch_additions | default([evpn_requested_stretch])}).splitlines() |
+             map('trim') | reject('match', '^(!|$)') | list }}
+        _evpn_frr_add_commands: [podman, exec, frr, vtysh, -c, configure terminal]
+      when: evpn_add_stretch | default(false) | bool
+
+    - name: Build native vtysh commands for the approved additions
+      ansible.builtin.set_fact:
+        _evpn_frr_add_commands: "{{ _evpn_frr_add_commands + ['-c', item] }}"
+      loop: "{{ _evpn_frr_fragment | default([]) }}"
+      when: evpn_add_stretch | default(false) | bool
+
+    - name: Ensure approved VNI settings and save through native FRR on every retry
+      ansible.builtin.command:
+        argv: "{{ _evpn_frr_add_commands + ['-c', 'write memory'] }}"
+      when: evpn_add_stretch | default(false) | bool
+      changed_when: true

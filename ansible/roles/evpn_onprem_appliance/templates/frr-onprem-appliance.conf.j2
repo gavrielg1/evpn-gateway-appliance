@@ -2,6 +2,10 @@
 ! Managed by Ansible — do not edit manually
 !
 ! KNOWN OPEN ITEM: no route-map/prefix-list policy; maximum-prefix below is only a defensive backstop (source-audit.md §1, "No BGP policy or limits").
+{% if _evpn_frr_additions is defined %}
+router bgp {{ bgp.onprem_asn }}
+ address-family l2vpn evpn
+{% else %}
 frr defaults traditional
 hostname {{ inventory_hostname }}
 log stdout informational
@@ -43,7 +47,8 @@ router bgp {{ bgp.onprem_asn }}
   neighbor {{ tunnel.cloud_ip }} activate
   neighbor {{ tunnel.cloud_ip }} maximum-prefix {{ bgp.max_prefix | default(1000) }}
   advertise-all-vni
-{% for s in stretches %}
+{% endif %}
+{% for s in (_evpn_frr_additions if _evpn_frr_additions is defined else stretches) %}
 {% set vni = 10000 + s.vlan %}
   vni {{ vni }}
    rd {{ tunnel.onprem_ip }}:{{ vni }}
@@ -58,6 +63,8 @@ router bgp {{ bgp.onprem_asn }}
  exit-address-family
 exit
 !
+{% if _evpn_frr_additions is not defined %}
 ip route {{ tunnel.network_cidr | default('10.44.44.0/24') }} blackhole
+{% endif %}
 !
 end

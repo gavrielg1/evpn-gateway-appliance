@@ -18,8 +18,19 @@ The relay peers with every host in the `cloud_workload` inventory group,
 reading `private_ip` from each host's vars and `workload_asn` from the role
 input. Record the peers manually in the inventory, or leave the group empty
 and let the role discover them: `frr_kubernetes_namespace` and
-`frr_kubernetes_label` must then be set, and the role reads running frr-k8s
+`frr_kubernetes_label` select the source (defaults `openshift-frr-k8s` and
+`app=frr-k8s`), and the role reads running frr-k8s
 pods on the Ansible controller into `cloud_workload`.
+
+Regular Deploy and Health-Check keep that behavior and the native Kubernetes
+client's existing authentication resolution, including kubeconfig. The reusable
+`discover_peers` entry point also accepts `evpn_peer_observation_only: true` for
+governed callers. That mode uses the same native Kubernetes authentication
+without extra connection probes and returns normalized `_evpn_cloud_infra_observed_workload_peers` and
+`_evpn_cloud_infra_workload_peer_source` facts without calling `add_host`. AAP uses these
+nonsecret observations for approval/revalidation; tokens and raw API responses
+are suppressed. Duplicate pods on the same node are normalized; conflicting
+node addresses or gateway-name collisions fail before inventory population.
 
 ## Requirements
 
@@ -47,3 +58,15 @@ pods on the Ansible controller into `cloud_workload`.
 - WireGuard key generation/loading (`tasks/wireguard_keys.yml`) only runs
   for `tunnel.type: wireguard`; every task touching key material sets
   `no_log: true`.
+
+## Additive deployment
+
+The shared Collection Deploy playbook supports `evpn_add_stretch: true` with a
+complete `stretches` target and `evpn_requested_stretch`. An optional
+`evpn_stretch_additions` list includes independent reviewed pending additions
+from SCM; otherwise only the survey addition is applied. It validates relevant
+live ownership before changing hosts, skips destructive cleanup and preserves
+existing stretches. `evpn_validate_only: true` runs the same path read-only for
+native AAP preflight. Full deployment retains its normal reconciliation behavior.
+See [the Add-Stretch guide](../../aap/OPERATIONS.md#add-stretch-survey-and-safe-operation)
+for native inventory ownership, approval, survey inputs and retry behavior.

@@ -187,3 +187,50 @@
     fail_msg: >-
       Multihoming requires two appliances with distinct VTEP addresses and ASNs, a routed transport,
       at least one stretch, and a physical access port.
+
+# The existing argument specs own types and required fields. Additive mode adds
+# preservation and cross-stretch overlap checks; the survey cannot alter another definition.
+- name: Require additive inputs to preserve the baseline within the complete target
+  ansible.builtin.assert:
+    that:
+      - _additions | length > 0
+      - _additions | difference(stretches) | length == 0
+      - evpn_existing_stretches | default([]) | difference(stretches) | length == 0
+    fail_msg: The complete target must preserve existing stretches and contain every approved addition.
+  vars:
+    _additions: "{{ evpn_stretch_additions | default([evpn_requested_stretch]) }}"
+  when: evpn_add_stretch | default(false) | bool
+
+- name: Reject an addition whose subnet overlaps another desired stretch
+  ansible.builtin.assert:
+    that:
+      - not (item.0.subnet | ansible.utils.ipaddr('network') | ansible.utils.ipaddr(item.1.subnet))
+      - not (item.1.subnet | ansible.utils.ipaddr('network') | ansible.utils.ipaddr(item.0.subnet))
+    fail_msg: The requested subnet overlaps an existing stretch.
+  loop: "{{ stretches | product(evpn_stretch_additions | default([evpn_requested_stretch] if evpn_add_stretch | default(false) | bool else [])) | list }}"
+  when:
+    - evpn_add_stretch | default(false) | bool
+    - item.0.vlan != item.1.vlan
+
+- name: Require usable distinct requested gateway addresses in the new subnet
+  ansible.builtin.assert:
+    that:
+      - item.cloud_gateway | ansible.utils.ipv4('address') is truthy
+      - item.cloud_gateway | ansible.utils.ipaddr(item.subnet) is truthy
+      - item.cloud_gateway != (item.subnet | ansible.utils.ipaddr('network'))
+      - item.cloud_gateway != (item.subnet | ansible.utils.ipaddr('broadcast'))
+      - item.cloud_gateway != item.onprem_gateway
+    fail_msg: Supply two distinct usable gateway addresses inside the requested stretch subnet.
+  when: evpn_add_stretch | default(false) | bool
+  loop: "{{ evpn_stretch_additions | default([evpn_requested_stretch] if evpn_add_stretch | default(false) | bool else []) }}"
+
+- name: Keep the requested overlay subnet separate from the existing tunnel network
+  ansible.builtin.assert:
+    that:
+      - not (item.subnet | ansible.utils.ipaddr('network') | ansible.utils.ipaddr(_tunnel_network))
+      - not (_tunnel_network | ansible.utils.ipaddr('network') | ansible.utils.ipaddr(item.subnet))
+    fail_msg: The requested stretch overlaps the existing tunnel network.
+  vars:
+    _tunnel_network: "{{ tunnel.network_cidr | default('10.44.44.0/24') }}"
+  when: evpn_add_stretch | default(false) | bool
+  loop: "{{ evpn_stretch_additions | default([evpn_requested_stretch] if evpn_add_stretch | default(false) | bool else []) }}"

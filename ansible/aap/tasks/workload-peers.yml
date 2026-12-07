@@ -1,0 +1,64 @@
+---
+# Compare fresh observations, never add_host's merged membership. A removed pod
+# must not survive revalidation merely because its host was added earlier.
+- name: Remember whether this job needs discovery rather than declared peers
+  ansible.builtin.set_fact:
+    _cac_peer_discovery: "{{ groups.get('cloud_workload', []) | length == 0 }}"
+  when: cac_peer_action == 'resolve'
+
+- name: Require one reviewed discovery policy across relay hosts
+  ansible.builtin.assert:
+    that:
+      - hostvars[item].frr_kubernetes_namespace | default('openshift-frr-k8s') == _namespace
+      - hostvars[item].frr_kubernetes_label | default('app=frr-k8s') == _label
+    fail_msg: Relay hosts must share the reviewed discovery namespace and label selector.
+  vars:
+    _namespace: "{{ hostvars[groups['cloud_infra'] | sort | first].frr_kubernetes_namespace | default('openshift-frr-k8s') }}"
+    _label: "{{ hostvars[groups['cloud_infra'] | sort | first].frr_kubernetes_label | default('app=frr-k8s') }}"
+  loop: "{{ groups['cloud_infra'] }}"
+  when: _cac_peer_discovery
+
+- name: Observe workload nodes through the existing Collection discovery tasks
+  ansible.builtin.include_role:
+    name: evpn_cloud_infra
+    tasks_from: discover_peers
+  vars:
+    evpn_peer_observation_only: true
+    frr_kubernetes_namespace: "{{ hostvars[groups['cloud_infra'] | sort | first].frr_kubernetes_namespace | default('openshift-frr-k8s') }}"
+    frr_kubernetes_label: "{{ hostvars[groups['cloud_infra'] | sort | first].frr_kubernetes_label | default('app=frr-k8s') }}"
+  when: _cac_peer_discovery
+
+- name: Initialize the current peer snapshot independently of approved evidence
+  ansible.builtin.set_fact:
+    _cac_current_workload_peers: "{{ _evpn_cloud_infra_observed_workload_peers if _cac_peer_discovery else [] }}"
+    _cac_current_workload_source: "{{ _evpn_cloud_infra_workload_peer_source if _cac_peer_discovery else {'mode': 'inventory'} }}"
+
+- name: Validate explicitly declared workload addresses
+  ansible.builtin.assert:
+    that:
+      - hostvars[item].private_ip is defined
+      - hostvars[item].private_ip is string
+      - hostvars[item].private_ip | trim | length > 0
+    fail_msg: Every declared cloud_workload peer requires a nonempty private_ip in inventory.
+  loop: "{{ groups.get('cloud_workload', []) }}"
+  when: not _cac_peer_discovery
+
+- name: Normalize explicitly declared peers
+  ansible.builtin.set_fact:
+    _cac_current_workload_peers: "{{ _cac_current_workload_peers + [{'name': item, 'private_ip': hostvars[item].private_ip}] }}"
+  loop: "{{ groups.get('cloud_workload', []) | sort }}"
+  when: not _cac_peer_discovery
+
+- name: Retain the resolved snapshot for the execution context
+  ansible.builtin.set_fact:
+    _cac_workload_peers: "{{ _cac_current_workload_peers }}"
+    _cac_workload_peer_source: "{{ _cac_current_workload_source }}"
+  when: cac_peer_action == 'resolve'
+
+- name: Reject peers or source changing during live preflight
+  ansible.builtin.assert:
+    that:
+      - _cac_current_workload_peers == _cac_workload_peers
+      - _cac_current_workload_source == _cac_workload_peer_source
+    fail_msg: Workload peers or discovery source changed; relaunch preflight and obtain fresh approval before mutation.
+  when: cac_peer_action == 'check'
