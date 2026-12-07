@@ -1,0 +1,192 @@
+---
+# Bind native AAP snapshots and identities; product validation stays in the
+# Collection. API responses may contain customer variables and stay suppressed.
+- name: Require a governed AAP workflow and its native API credential
+  ansible.builtin.assert:
+    that:
+      - awx_job_id is defined
+      - awx_workflow_job_id is defined
+      - lookup('ansible.builtin.env', 'CONTROLLER_HOST') is match('^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$')
+      - lookup('ansible.builtin.env', 'CONTROLLER_OAUTH_TOKEN') | length > 0
+      - lookup('ansible.builtin.env', 'CONTROLLER_VERIFY_SSL') | default('true', true) | bool
+      - not ansible_check_mode
+    fail_msg: Launch the governed workflow with the configured API credential and trusted Gateway TLS.
+  no_log: true
+
+- name: Read the actual job bindings through Gateway
+  ansible.builtin.uri:
+    url: "{{ _cac_api }}/jobs/{{ awx_job_id }}/"
+    headers: &context_auth
+      Authorization: "Bearer {{ lookup('ansible.builtin.env', 'CONTROLLER_OAUTH_TOKEN') }}"
+    unredirected_headers: [Authorization]
+    validate_certs: true
+    return_content: true
+  register: _cac_job_response
+  no_log: true
+
+- name: Retain native job bindings
+  ansible.builtin.set_fact:
+    _cac_job: "{{ _cac_job_response.json }}"
+  no_log: true
+
+- name: Read the native inventory Project workflow and runtime identities
+  ansible.builtin.uri:
+    url: "{{ _cac_api }}/{{ item }}"
+    headers: *context_auth
+    unredirected_headers: [Authorization]
+    validate_certs: true
+    return_content: true
+  loop:
+    - "inventories/{{ _cac_job.inventory }}/"
+    - "projects/{{ _cac_job.project }}/"
+    - "inventories/{{ _cac_job.inventory }}/script/?hostvars=1"
+    - "inventories/{{ _cac_job.inventory }}/inventory_sources/?page_size=2"
+    - "jobs/{{ awx_job_id }}/credentials/"
+    - "execution_environments/{{ _cac_job.execution_environment }}/"
+    - "workflow_jobs/{{ awx_workflow_job_id }}/"
+  register: _cac_reads
+  no_log: true
+
+- name: Resolve authoritative variables and native webhook metadata
+  ansible.builtin.set_fact:
+    _cac_inventory_variables: "{{ _cac_reads.results[0].json.variables | default('{}', true) | from_yaml }}"
+    _cac_inventory_digest: "{{ _cac_reads.results[2].json | to_json(sort_keys=true) | hash('sha256') }}"
+    _cac_workflow: "{{ _cac_reads.results[6].json }}"
+    _cac_workflow_vars: "{{ _cac_reads.results[6].json.extra_vars | default('{}', true) | from_yaml }}"
+    _cac_is_scm: "{{ cac_inventory_source_id | default(0) | int > 0 }}"
+    _cac_inventory_revision: ''
+  no_log: true
+
+- name: Require one stable automation revision and a standard inventory
+  ansible.builtin.assert:
+    that:
+      - _cac_reads.results[0].json.kind | default('') == ''
+      - _cac_reads.results[1].json.status == 'successful'
+      - _cac_job.scm_revision == _cac_reads.results[1].json.scm_revision
+      - _cac_job.scm_revision == cac_automation_revision | default(_cac_job.scm_revision)
+      - not _cac_reads.results[1].json.scm_update_on_launch
+      - not _cac_reads.results[1].json.allow_override
+      - _cac_inventory_variables.stretches is sequence
+      - _cac_inventory_variables.stretches is not string
+      - _cac_inventory_variables.stretches | length > 0
+      - >-
+        (_cac_is_scm and _cac_reads.results[3].json.count == 1 and
+         _cac_reads.results[3].json.results[0].id == cac_inventory_source_id | int) or
+        (not _cac_is_scm and _cac_reads.results[3].json.count == 0)
+    fail_msg: Use the configured standard inventory/source and stable reviewed automation Project.
+
+- name: Re-resolve the authoritative SCM revision before validation or execution
+  ansible.builtin.include_tasks: scm.yml
+  vars:
+    cac_scm_action: check
+  when: _cac_is_scm
+
+# Read webhook metadata from the native parent workflow, not operator variables.
+# A push may launch a request but never authorizes mutation without approval.
+- name: Validate an inventory repository push before accepting its desired state
+  when: _cac_workflow.launch_type | default('') == 'webhook'
+  no_log: true
+  block:
+    - name: Require SCM deploy and one supported push event
+      ansible.builtin.assert:
+        that:
+          - _cac_is_scm
+          - not (evpn_add_stretch | default(false) | bool)
+          - _cac_workflow_vars.awx_webhook_event_type | default('') in ['push', 'Push Hook']
+          - _payload.ref | default('') == 'refs/heads/' ~ cac_inventory_branch
+          - _payload.after | default('') == _cac_inventory_revision
+          - _payload.after | default('') is match('^(?!0{40}$)[0-9a-f]{40}$')
+          - _repo_identity == _configured_identity
+        fail_msg: Accept only a push from the configured inventory repository/ref at the synchronized revision; stale events require a fresh request.
+      vars:
+        _payload: "{{ _cac_workflow_vars.awx_webhook_payload | default({}) }}"
+        _repo_url: "{{ _payload.repository.html_url | default(_payload.project.web_url | default('')) }}"
+        _repo_identity: "{{ _repo_url | regex_replace('^https://', '') | regex_replace('[.]git/?$', '') | regex_replace('/$', '') }}"
+        _configured_identity: >-
+          {{ ((cac_inventory_repository[4:] | replace(':', '/', 1)) if cac_inventory_repository.startswith('git@')
+              else cac_inventory_repository | regex_replace('^(https://|ssh://git@)', '')) |
+             regex_replace('[.]git/?$', '') | regex_replace('/$', '') }}
+
+- name: Enforce the reviewed operation marker instead of dispatching by Git diff
+  ansible.builtin.assert:
+    that:
+      - _cac_inventory_variables.aap_inventory_operation | default('') == ('add-stretch' if evpn_add_stretch | default(false) | bool else 'deploy')
+    fail_msg: Set aap_inventory_operation in reviewed inventory to deploy or add-stretch; a stretch-only revision cannot run full Deploy.
+  when: _cac_is_scm
+
+- name: Detect stretch overrides without exposing variable contents
+  ansible.builtin.set_fact:
+    _cac_has_stretch_overrides: >-
+      {{ ((_cac_reads.results[2].json._meta.hostvars.values() | list) +
+          (_cac_reads.results[2].json | dict2items | rejectattr('key', 'in', ['all', '_meta']) |
+           map(attribute='value.vars', default={}) | list)) |
+         map('dict2items') | flatten | selectattr('key', 'equalto', 'stretches') | list | length > 0 }}
+    _cac_target_models: []
+  no_log: true
+
+- name: Reject shadowing or targets absent from the current enabled inventory
+  ansible.builtin.assert:
+    that:
+      - not _cac_has_stretch_overrides
+      - >-
+        (groups['cloud_infra'] + groups['onprem_appliances']) |
+        difference(_cac_reads.results[2].json._meta.hostvars.keys() | list) | length == 0
+    fail_msg: Keep shared stretches in Inventory Variables and use the same enabled gateway targets.
+
+- name: Bind nonsecret effective gateway inputs
+  ansible.builtin.set_fact:
+    _cac_target_models: >-
+      {{ _cac_target_models + [{'name': item, 'address': hostvars[item].ansible_host | default(item),
+         'bgp': hostvars[item].bgp, 'tunnel': hostvars[item].tunnel,
+         'private_ip': hostvars[item].private_ip | default(''),
+         'trunk': hostvars[item].trunk_interface | default(''),
+         'relay': hostvars[item].infra_relay_host | default('')}] }}
+  loop: "{{ (groups['cloud_infra'] + groups['onprem_appliances']) | sort }}"
+
+- name: Default to the complete authoritative target
+  ansible.builtin.set_fact:
+    _cac_existing_stretches: "{{ _cac_inventory_variables.stretches }}"
+    _cac_stretch_target: "{{ _cac_inventory_variables.stretches | sort(attribute='vlan') }}"
+    _cac_addition: {}
+    _cac_additions: []
+
+- name: Validate and construct an additive target using the existing adapter
+  ansible.builtin.include_tasks: add-stretch.yml
+  vars:
+    cac_inventory_action: prepare
+  when: evpn_add_stretch | default(false) | bool
+
+- name: Bind the complete reviewed execution context
+  ansible.builtin.set_fact:
+    _cac_stretch_context:
+      workflow: "{{ awx_workflow_job_id | int }}"
+      targets: "{{ _cac_target_models }}"
+      workload_peers: "{{ _cac_workload_peers }}"
+      workload_peer_source: "{{ _cac_workload_peer_source }}"
+      inventory: "{{ _cac_job.inventory }}"
+      inventory_digest: "{{ _cac_inventory_digest }}"
+      inventory_revision: "{{ _cac_inventory_revision }}"
+      project: "{{ _cac_job.project }}"
+      revision: "{{ _cac_job.scm_revision }}"
+      execution_environment: "{{ _cac_job.execution_environment }}"
+      ee_image: "{{ _cac_reads.results[5].json.image }}"
+      credentials: "{{ _cac_reads.results[4].json.results | map(attribute='id') | sort }}"
+      addition: "{{ _cac_addition }}"
+      additions: "{{ _cac_additions }}"
+      existing: "{{ _cac_existing_stretches | sort(attribute='vlan') }}"
+      target: "{{ _cac_stretch_target }}"
+      webhook: "{{ _cac_workflow.launch_type | default('') == 'webhook' }}"
+
+- name: Require the exact approved context inside the serialized execution job
+  ansible.builtin.assert:
+    that:
+      - cac_approved_stretch is defined
+      - cac_approved_stretch.context == _cac_stretch_context
+      - _age | float >= 0
+      - _age | float < cac_approval_timeout | int
+    fail_msg: Approved context changed or expired; relaunch preflight and obtain fresh approval. No automatic rebase is authorized.
+  vars:
+    _age: >-
+      {{ ((now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') | to_datetime('%Y-%m-%dT%H:%M:%SZ')) -
+          (cac_approved_stretch.created_at | to_datetime('%Y-%m-%dT%H:%M:%SZ'))).total_seconds() }}
+  when: not (evpn_validate_only | default(false) | bool)

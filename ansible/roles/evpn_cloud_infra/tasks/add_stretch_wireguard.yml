@@ -1,0 +1,85 @@
+---
+# Reuse the deployed tunnel. Only relevant prefixes/route ownership are checked;
+# unrelated management routes and host configuration do not block an addition.
+- name: Validate and extend routing for the approved additions
+  vars:
+    _additions: "{{ evpn_stretch_additions | default([evpn_requested_stretch]) }}"
+    _subnets: "{{ _additions | map(attribute='subnet') | list }}"
+  block:
+    # VLAN addition must not adopt discovery changes as BGP reconfiguration.
+    - name: Read the deployed relay neighbors before adding a stretch
+      ansible.builtin.command:
+        argv: [podman, exec, frr, vtysh, -c, show running-config]
+      register: _evpn_cloud_infra_stretch_relay_bgp
+      changed_when: false
+      no_log: true
+
+    - name: Require workload neighbors to match the existing relay configuration
+      ansible.builtin.assert:
+        that:
+          - >-
+            (_evpn_cloud_infra_stretch_relay_bgp.stdout | regex_findall('(?m)^ neighbor (\S+) remote-as ' ~ (bgp.workload_asn | string) ~ '$') | sort) ==
+            (groups.get('cloud_workload', []) | map('extract', hostvars, 'private_ip') | unique | sort)
+        fail_msg: Add-Stretch cannot change relay workload neighbors; review and apply topology changes through governed Deploy first.
+
+    - name: Read the current WireGuard peer and prefix ownership
+      ansible.builtin.command: wg show wg0 allowed-ips
+      register: _evpn_cloud_infra_stretch_peer
+      changed_when: false
+      no_log: true
+
+    - name: Require the existing single-peer tunnel and preserve every live prefix
+      ansible.builtin.assert:
+        that:
+          - _evpn_cloud_infra_stretch_peer.stdout_lines | length == 1
+          - (_evpn_cloud_infra_stretch_peer.stdout | replace(',', ' ')).split()[0] != '(none)'
+          - (_evpn_cloud_infra_stretch_peer.stdout | replace(',', ' ')).split()[1:] | difference(_evpn_allowed) | length == 0
+          - _evpn_allowed | difference((_evpn_cloud_infra_stretch_peer.stdout | replace(',', ' ')).split()[1:] + _subnets) | length == 0
+        fail_msg: The relay tunnel has missing or unexpected prefixes; Add-Stretch cannot remove or adopt unrelated routes.
+      vars:
+        _evpn_allowed: "{{ [tunnel.onprem_ip ~ '/32'] + (stretches | map(attribute='subnet') | list) }}"
+
+    - name: Inspect routes for a collision with the requested subnet
+      ansible.builtin.command: ip -j -4 route show table main
+      register: _evpn_cloud_infra_stretch_routes_read
+      changed_when: false
+
+    - name: Reject overlapping routes while accepting a matching interrupted attempt
+      ansible.builtin.assert:
+        that:
+          - >-
+            item.0.dst in ['default', '0.0.0.0/0'] or
+            (item.0.dst == item.1.subnet and item.0.dev | default('') == 'wg0' and 'gateway' not in item.0) or
+            (not (item.0.dst | ansible.utils.ipaddr('network') | ansible.utils.ipaddr(item.1.subnet)) and
+             not (item.1.subnet | ansible.utils.ipaddr('network') | ansible.utils.ipaddr(item.0.dst)))
+        fail_msg: The requested subnet overlaps an existing route; Add-Stretch cannot redirect an owned or management network.
+      loop: "{{ (_evpn_cloud_infra_stretch_routes_read.stdout | from_json) | product(_additions) | list }}"
+
+    - name: Extend tunnel routing only during approved execution
+      when: not (evpn_validate_only | default(false) | bool)
+      block:
+        - name: Extend WireGuard AllowedIPs without regenerating keys or restarting the interface
+          ansible.builtin.command:
+            argv: [wg, set, wg0, peer, "{{ (_evpn_cloud_infra_stretch_peer.stdout | replace(',', ' ')).split()[0] }}", allowed-ips,
+                   "{{ ([tunnel.onprem_ip ~ '/32'] + (stretches | map(attribute='subnet') | list)) | join(',') }}"]
+          when: _subnets | difference((_evpn_cloud_infra_stretch_peer.stdout | replace(',', ' ')).split()[1:]) | length > 0
+          changed_when: true
+          no_log: true
+
+        # wg set does not install the kernel route. Never replace a foreign route.
+        - name: Add a missing subnet route through the existing tunnel
+          ansible.builtin.command:
+            argv: [ip, route, add, "{{ item.subnet }}", dev, wg0]
+          loop: "{{ _additions }}"
+          when: (_evpn_cloud_infra_stretch_routes_read.stdout | from_json) | selectattr('dst', 'equalto', item.subnet) | list | length == 0
+          changed_when: true
+
+        - name: Persist the same complete prefix list for subsequent boots
+          ansible.builtin.lineinfile:
+            path: /etc/wireguard/wg0.conf
+            regexp: '^AllowedIPs\s*='
+            line: "AllowedIPs = {{ ([tunnel.onprem_ip ~ '/32'] + (stretches | map(attribute='subnet') | list)) | join(', ') }}"
+            create: false
+            mode: '0600'
+          no_log: true
+          diff: false

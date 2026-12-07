@@ -10,7 +10,7 @@
   ansible.builtin.include_role:
     name: evpn_cloud_infra
     tasks_from: wireguard_keys
-  when: tunnel.type == 'wireguard'
+  when: tunnel.type == 'wireguard' and not (evpn_add_stretch | default(false) | bool)
 
 - name: Install packages (skipped on bootc images)
   ansible.builtin.dnf:
@@ -19,7 +19,8 @@
          + (['wireguard-tools'] if tunnel.type == 'wireguard' else [])
          + (['libreswan'] if tunnel.type == 'ipsec' else []) }}
     state: present
-  when: ansible_facts.pkg_mgr in ['dnf', 'dnf5', 'yum']
+  when: not (evpn_add_stretch | default(false) | bool)
+        and ansible_facts.pkg_mgr in ['dnf', 'dnf5', 'yum']
 
 - name: Configure AWS IPsec tunnels
   ansible.builtin.include_tasks: ipsec.yml
@@ -28,7 +29,7 @@
 # A host switched from IPsec would otherwise keep the AWS tunnels and their keys.
 - name: Remove AWS IPsec configuration for other transports
   ansible.builtin.include_tasks: ipsec_absent.yml
-  when: tunnel.type != 'ipsec'
+  when: tunnel.type != 'ipsec' and not (evpn_add_stretch | default(false) | bool) and not (evpn_validate_only | default(false) | bool)
 
 - name: Enable IP forwarding
   ansible.posix.sysctl:
@@ -39,6 +40,7 @@
   loop:
     - net.ipv4.ip_forward
     - net.ipv4.conf.all.forwarding
+  when: not (evpn_add_stretch | default(false) | bool)
 
 - name: Deploy WireGuard client config
   no_log: true
@@ -48,14 +50,14 @@
     dest: /etc/wireguard/wg0.conf
     mode: "0600"
   notify: Restart WireGuard
-  when: tunnel.type == 'wireguard'
+  when: tunnel.type == 'wireguard' and not (evpn_add_stretch | default(false) | bool)
 
 - name: Enable and start WireGuard
   ansible.builtin.systemd:
     name: wg-quick@wg0
     state: started
     enabled: true
-  when: tunnel.type == 'wireguard'
+  when: tunnel.type == 'wireguard' and not (evpn_add_stretch | default(false) | bool)
 
 # A host switched from WireGuard would otherwise keep wg0 and its routes, which shadow the new transport.
 - name: Stop and disable WireGuard for other transports
@@ -78,53 +80,56 @@
   vars:
     evpn_frr_config_template: frr-onprem-appliance.conf.j2
 
-- name: Create the ES FDB flush directories
-  ansible.builtin.file:
-    path: "{{ item }}"
-    state: directory
-    mode: "0755"
-  loop:
-    - /etc/ega
-    - /etc/systemd/system/frr-container.service.d
-  when: _evpn_onprem_appliance_multihoming
+- name: Maintain full deployment service and multihoming helpers
+  when: not (evpn_add_stretch | default(false) | bool) and not (evpn_validate_only | default(false) | bool)
+  block:
+    - name: Create the ES FDB flush directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/ega
+        - /etc/systemd/system/frr-container.service.d
+      when: _evpn_onprem_appliance_multihoming
 
-- name: Install the ES FDB flush helper
-  ansible.builtin.copy:
-    src: ega-es-fdb-flush.sh
-    dest: /etc/ega/es-fdb-flush.sh
-    mode: "0755"
-  when: _evpn_onprem_appliance_multihoming
+    - name: Install the ES FDB flush helper
+      ansible.builtin.copy:
+        src: ega-es-fdb-flush.sh
+        dest: /etc/ega/es-fdb-flush.sh
+        mode: "0755"
+      when: _evpn_onprem_appliance_multihoming
 
-- name: Flush the ES FDB after FRR starts
-  ansible.builtin.copy:
-    dest: /etc/systemd/system/frr-container.service.d/50-ega-es-flush.conf
-    content: |
-      [Service]
-      ExecStartPost=-/usr/bin/timeout -k 1s 30s /etc/ega/es-fdb-flush.sh {{ _evpn_onprem_appliance_trunk_port }}
-    mode: "0644"
-  when: _evpn_onprem_appliance_multihoming
+    - name: Flush the ES FDB after FRR starts
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/frr-container.service.d/50-ega-es-flush.conf
+        content: |
+          [Service]
+          ExecStartPost=-/usr/bin/timeout -k 1s 30s /etc/ega/es-fdb-flush.sh {{ _evpn_onprem_appliance_trunk_port }}
+        mode: "0644"
+      when: _evpn_onprem_appliance_multihoming
 
-- name: Remove the ES FDB flush without multihoming
-  ansible.builtin.file:
-    path: "{{ item }}"
-    state: absent
-  loop:
-    - /etc/systemd/system/frr-container.service.d/50-ega-es-flush.conf
-    - /etc/ega/es-fdb-flush.sh
-  when: not _evpn_onprem_appliance_multihoming
+    - name: Remove the ES FDB flush without multihoming
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/frr-container.service.d/50-ega-es-flush.conf
+        - /etc/ega/es-fdb-flush.sh
+      when: not _evpn_onprem_appliance_multihoming
 
-- name: Reload systemd for the FRR service drop-in
-  ansible.builtin.systemd:
-    daemon_reload: true
+    - name: Reload systemd for the FRR service drop-in
+      ansible.builtin.systemd:
+        daemon_reload: true
 
-# Check on every deploy: reload or nmstate may have just attached the ES.
-- name: Flush the ES FDB after reconciling FRR
-  ansible.builtin.command:
-    argv: [timeout, -k, 1s, 30s, /etc/ega/es-fdb-flush.sh, "{{ _evpn_onprem_appliance_trunk_port }}"]
-  register: _evpn_onprem_appliance_es_flush_result
-  changed_when: _evpn_onprem_appliance_es_flush_result.stdout.startswith('ES_FDB_FLUSHED ')
-  failed_when: false
-  when: _evpn_onprem_appliance_multihoming
+    # Check on every deploy: reload or nmstate may have just attached the ES.
+    - name: Flush the ES FDB after reconciling FRR
+      ansible.builtin.command:
+        argv: [timeout, -k, 1s, 30s, /etc/ega/es-fdb-flush.sh, "{{ _evpn_onprem_appliance_trunk_port }}"]
+      register: _evpn_onprem_appliance_es_flush_result
+      changed_when: _evpn_onprem_appliance_es_flush_result.stdout.startswith('ES_FDB_FLUSHED ')
+      failed_when: false
+      when: _evpn_onprem_appliance_multihoming
 
 - name: Flush handlers
   ansible.builtin.meta: flush_handlers

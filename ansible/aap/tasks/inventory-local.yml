@@ -1,0 +1,131 @@
+---
+# Import data only; never connect to hosts or execute product automation. Use the
+# native parser/export format so group_vars, host_vars and precedence stay Ansible's.
+- name: Load and reconcile the user owned local inventory
+  no_log: true
+  diff: false
+  block:
+    - name: Require an existing local inventory file
+      ansible.builtin.stat:
+        path: "{{ aap_inventory_file }}"
+      register: _cac_inventory_file_stat
+
+    - name: Require a regular file before invoking the static inventory plugins
+      ansible.builtin.assert:
+        that:
+          - _cac_inventory_file_stat.stat.exists
+          - _cac_inventory_file_stat.stat.isreg
+        fail_msg: Supply an existing YAML or INI inventory file with adjacent group_vars and host_vars directories.
+
+    # --export keeps group variables separate from host overrides. Flattening
+    # effective hostvars would otherwise freeze inherited values onto each host.
+    - name: Export the inventory with Ansible static inventory and variable loaders
+      ansible.builtin.command:
+        argv:
+          - ansible-inventory
+          - --inventory
+          - "{{ aap_inventory_file }}"
+          - --export
+          - --list
+      environment:
+        ANSIBLE_INVENTORY_ENABLED: yaml,ini
+        ANSIBLE_VARS_ENABLED: host_group_vars
+        ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED: 'true'
+        ANSIBLE_INVENTORY_UNPARSED_FAILED: 'true'
+        ANSIBLE_NOCOLOR: 'true'
+        ANSIBLE_LOG_PATH: /dev/null
+        ANSIBLE_DEBUG: 'false'
+        ANSIBLE_VERBOSITY: '0'
+      changed_when: false
+      check_mode: false
+      register: _cac_inventory_export
+
+    - name: Decode native inventory export in memory
+      ansible.builtin.set_fact:
+        _cac_inventory_data: "{{ _cac_inventory_export.stdout | from_json }}"
+        cacheable: false
+
+    - name: Select group records from the native export
+      ansible.builtin.set_fact:
+        _cac_inventory_groups: "{{ _cac_inventory_data | dict2items | rejectattr('key', 'equalto', '_meta') | list }}"
+        cacheable: false
+
+    - name: Include hosts without variables as well as explicit host variable records
+      ansible.builtin.set_fact:
+        _cac_inventory_hosts: >-
+          {{ ((_cac_inventory_data._meta.hostvars.keys() | list) +
+              (_cac_inventory_groups | map(attribute='value.hosts', default=[]) | flatten)) | unique | sort }}
+        cacheable: false
+
+    - name: Reject an empty or unparsed inventory before creating AAP records
+      ansible.builtin.assert:
+        that: _cac_inventory_hosts | length > 0
+        fail_msg: The local inventory must define at least one explicit host.
+
+    - name: Require shared stretch state only at inventory level before importing
+      ansible.builtin.assert:
+        that:
+          - >-
+            (_cac_inventory_data._meta.hostvars.values() | list |
+             map('dict2items') | flatten | selectattr('key', 'equalto', 'stretches') | list | length) == 0
+          - >-
+            (_cac_inventory_groups | rejectattr('key', 'equalto', 'all') |
+             map(attribute='value.vars', default={}) | map('dict2items') | flatten |
+             selectattr('key', 'equalto', 'stretches') | list | length) == 0
+        fail_msg: Put the initial shared stretches in group_vars/all.yml, not host or child-group overrides.
+
+    # Do not let a later SCM/cloud synchronization overwrite this local import.
+    - name: Reject another inventory source as a competing writer
+      ansible.builtin.assert:
+        that: _sources | length == 0
+        fail_msg: Local import requires a dedicated inventory without inventory sources; select a new inventory name.
+      vars:
+        _sources: >-
+          {{ query('ansible.controller.controller_api', 'inventory_sources',
+             query_params={'inventory': _cac_inventory[0].id}, return_all=true) }}
+      when: _cac_inventory | length > 0
+
+    - name: Create or update the native inventory and its all group variables
+      ansible.controller.inventory:
+        name: "{{ _cac_inventory_name }}"
+        organization: "{{ aap_organization }}"
+        # After seeding, AAP owns stretches; reimporting an old local file must
+        # not discard additions successfully saved by the governed workflow.
+        variables: >-
+          {{ _cac_inventory_data.get('all', {}).get('vars', {}) |
+             combine({'stretches': _cac_existing_vars.stretches} if _cac_existing_vars.stretches is defined else {}) }}
+        state: present
+      register: _cac_local_inventory
+      vars:
+        _cac_existing_vars: "{{ (_cac_inventory[0].variables | default('{}', true) | from_yaml) if _cac_inventory | length > 0 else {} }}"
+
+    - name: Create or update explicit host variables without flattening group inheritance
+      ansible.controller.host:
+        name: "{{ item }}"
+        inventory: "{{ _cac_local_inventory.id | string }}"
+        variables: >-
+          {{ (_cac_inventory_data.get('ungrouped', {}).get('vars', {})
+              if item in _cac_inventory_data.get('ungrouped', {}).get('hosts', []) else {}) |
+             combine(_cac_inventory_data._meta.hostvars.get(item, {})) }}
+        state: present
+      loop: "{{ _cac_inventory_hosts }}"
+
+    # all is represented by inventory.variables; ungrouped is automatic in AAP.
+    - name: Create native groups and preserve existing host memberships
+      ansible.controller.group:
+        name: "{{ item.key }}"
+        inventory: "{{ _cac_local_inventory.id | string }}"
+        variables: "{{ item.value.get('vars', {}) }}"
+        hosts: "{{ item.value.get('hosts', []) }}"
+        preserve_existing_hosts: true
+        state: present
+      loop: "{{ _cac_inventory_groups | rejectattr('key', 'in', ['all', 'ungrouped']) | list }}"
+
+    - name: Link child groups only after every named group exists
+      ansible.controller.group:
+        name: "{{ item.key }}"
+        inventory: "{{ _cac_local_inventory.id | string }}"
+        children: "{{ item.value.get('children', []) | difference(['all', 'ungrouped']) }}"
+        preserve_existing_children: true
+        state: present
+      loop: "{{ _cac_inventory_groups | rejectattr('key', 'in', ['all', 'ungrouped']) | list }}"

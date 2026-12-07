@@ -1,0 +1,48 @@
+---
+# Existing-resource references and environment data only. CaC-created object
+# names are fixed in lifecycle.yml/configure.yml, not consumer naming options.
+# Copy outside Git and override with -e @/private/evpn-aap.yml. Authentication is environment-only.
+# Fill required references; retain defaults for optional overrides. Leave unused
+# optional credential references empty, rather than supplying secret values.
+aap_organization: ''
+aap_project: ''
+aap_inventory: ''  # required for existing/scm; optional and ignored for local_file
+# local_file imports a user-owned static inventory and adjacent variable files.
+# existing only binds an AAP inventory; scm workflows synchronize its reviewed Git source.
+# Optional selector override; default local_file creates/updates EVPN Gateway - Inventory.
+aap_inventory_mode: local_file  # local_file | existing | scm
+aap_inventory_file: ''  # required for local_file; optional/ignored otherwise; absolute hosts.yml or hosts.ini path
+aap_inventory_source: ''  # required for scm; optional/ignored otherwise; existing source name
+aap_inventory_revision: ''  # required for scm; optional/ignored otherwise; full synchronized commit SHA at bootstrap
+# Expected synchronized automation commit SHA, not a branch name (main is valid in AAP).
+aap_project_revision: ''
+# User-supplied EE already registered in AAP. CaC only validates and binds it;
+# this delivery does not build, publish, register or upgrade an EE image.
+# See README.md: User-supplied Execution Environment for the runtime contract.
+aap_execution_environment: ''  # exact existing AAP EE name
+aap_execution_environment_image: ''  # exact approved registry/repository@sha256:digest
+aap_instance_group: ''  # existing Container Group with max_concurrent_jobs: 1
+aap_machine_credential: ''
+aap_cloud_credential: ''  # optional existing runtime/discovery credential; leave empty when not needed
+aap_webhook_credential: ''  # optional Git-provider PAT credential name for status callbacks, not webhook HMAC key
+aap_operators_team: ''  # Deploy/Add-Stretch workflow launch only
+aap_healthcheck_team: ''  # standalone/scheduled health only; distinct from deployers
+aap_approvers_team: ''
+aap_admins_team: ''
+# Deployment topology is entered in the AAP UI survey at launch, not during CaC bootstrap.
+# Optional role-name/ID overrides; keep these defaults when they match your AAP instance.
+aap_role_definitions:
+  job_execute: JobTemplate Execute
+  workflow_execute: WorkflowJobTemplate Execute
+  workflow_approve: WorkflowJobTemplate Approve
+  job_admin: JobTemplate Admin
+  workflow_admin: WorkflowJobTemplate Admin
+aap_webhook_service: ''  # optional; empty disables webhooks; github or gitlab enables them in scm mode only
+# Scheduling is bootstrap configuration, independent of deployment survey answers.
+# Optional interval override; default every 5 minutes. Must remain a positive integer.
+aap_healthcheck_interval_minutes: 5
+# A stable UTC anchor keeps reapplication idempotent; past starts use the next occurrence.
+# Optional rule override for a specific start/timezone; an empty rule removes the schedule.
+# The default enables scheduling; set '' for configuration-only or undeployed-host tests.
+aap_healthcheck_rrule: "DTSTART:20260101T000000Z RRULE:FREQ=MINUTELY;INTERVAL={{ aap_healthcheck_interval_minutes }}"
+aap_approval_timeout: 3600  # optional override; default 1 hour; integer seconds from 60 to 86400

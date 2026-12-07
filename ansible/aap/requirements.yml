@@ -1,0 +1,7 @@
+---
+# Administration dependencies only; never install these into the runtime EE.
+collections:
+  - name: ansible.platform
+    version: '>=2.7.0'
+  - name: ansible.controller
+    version: '>=4.8.0'

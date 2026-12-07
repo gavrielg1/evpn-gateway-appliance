@@ -20,6 +20,7 @@ desired=" {% for s in stretches %}{{ s.vlan }} {% endfor %}"
 # separated so the " $vid " membership tests below work.
 current=" $(bridge vlan show dev trunk-br | awk 'NR>1 {for (i=1;i<=NF;i++) if ($i ~ /^[0-9]+$/) {print $i; break}}' | tr '\n' ' ')"
 
+{% if not (evpn_add_stretch | default(false)) %}
 # Remove any self VID we no longer want (never the default PVID 1).
 for vid in $current; do
     [ "$vid" = "1" ] && continue
@@ -29,6 +30,7 @@ for vid in $current; do
     esac
 done
 
+{% endif %}
 # Add any desired VID not already present.
 for vid in $desired; do
     case " $current " in

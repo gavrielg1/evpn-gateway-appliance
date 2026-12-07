@@ -1,0 +1,579 @@
+---
+# Administration only. Reuse BYOI resources and invoke the existing Collection
+# through fixed Project playbooks. Local inventory import creates AAP records,
+# never gateway hosts or execution capacity.
+- name: Configure EVPN lifecycle governance through platform gateway
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment:
+    CONTROLLER_OPTIONAL_API_URLPATTERN_PREFIX: /api/controller/
+  # Platform action plugins resolve task parameters before module env fallbacks.
+  # Bind Gateway authentication explicitly for identity and RBAC operations.
+  module_defaults:
+    ansible.platform.organization: &platform_auth
+      aap_hostname: "{{ lookup('ansible.builtin.env', 'AAP_HOSTNAME') }}"
+      aap_token: "{{ lookup('ansible.builtin.env', 'AAP_TOKEN') }}"
+      aap_validate_certs: true
+    ansible.platform.role_team_assignment: *platform_auth
+  vars_files:
+    - vars/user_inputs.yml
+    - vars/lifecycle.yml
+  vars:
+    # Only SCM environments need the native synchronization entry point.
+    _cac_templates: >-
+      {{ cac_job_templates if aap_inventory_mode == 'scm' else
+         cac_job_templates | rejectattr('scm_only', 'defined') | list }}
+    _cac_workflow_specs: "{{ cac_workflows }}"
+    _cac_managed_names: "{{ (_cac_templates + _cac_workflow_specs) | map(attribute='name') | list }}"
+  tasks:
+    - name: Validate the existing resource and release contract
+      ansible.builtin.assert:
+        that:
+          - lookup('ansible.builtin.vars', item) is string
+          - lookup('ansible.builtin.vars', item) | length > 0
+        fail_msg: Supply every required BYOI name and reviewed release identity in private variables.
+      loop:
+        - aap_organization
+        - aap_project
+        - aap_execution_environment
+        - aap_instance_group
+        - aap_machine_credential
+        - aap_operators_team
+        - aap_healthcheck_team
+        - aap_approvers_team
+        - aap_admins_team
+
+    - name: Validate revisions approval and provider settings
+      ansible.builtin.assert:
+        that:
+          - aap_project_revision is match('^[0-9a-f]{40}$')
+          - aap_inventory_mode in ['local_file', 'existing', 'scm']
+          - aap_execution_environment_image is match('^[a-z0-9][a-z0-9.:/-]+@sha256:[0-9a-f]{64}$')
+          - aap_webhook_service in ['', 'github', 'gitlab']
+          - aap_approval_timeout is integer and aap_approval_timeout >= 60 and aap_approval_timeout <= 86400
+          - >-
+            [aap_operators_team, aap_healthcheck_team, aap_approvers_team, aap_admins_team] |
+            unique | length == 4
+          - aap_role_definitions is mapping
+          - >-
+            ['job_execute', 'workflow_execute', 'workflow_approve', 'job_admin', 'workflow_admin'] |
+            difference(aap_role_definitions.keys() | list) | length == 0
+          - aap_role_definitions.values() | select('equalto', '') | list | length == 0
+
+    - name: Validate the health schedule interval and optional recurrence rule
+      ansible.builtin.assert:
+        that:
+          - aap_healthcheck_interval_minutes is integer and aap_healthcheck_interval_minutes is not boolean
+          - aap_healthcheck_interval_minutes > 0
+          - aap_healthcheck_rrule is string
+        fail_msg: Set a positive integer health-check interval in minutes, or override the recurrence rule; an empty rule removes the schedule.
+
+    - name: Require an existing inventory reference only for BYOI modes
+      ansible.builtin.assert:
+        that:
+          - aap_inventory is string and aap_inventory | length > 0
+        fail_msg: Existing and SCM modes require the name or reference of your existing AAP inventory.
+      when: aap_inventory_mode != 'local_file'
+
+    - name: Bind the fixed managed inventory name or existing inventory reference
+      ansible.builtin.set_fact:
+        _cac_inventory_name: "{{ 'EVPN Gateway - Inventory' if aap_inventory_mode == 'local_file' else aap_inventory }}"
+        cacheable: false
+
+    - name: Require a local static inventory path for file import
+      ansible.builtin.assert:
+        that:
+          - aap_inventory_file is string
+          - aap_inventory_file is match('^/')
+        fail_msg: Set aap_inventory_file to an absolute local hosts.yml or hosts.ini path, with adjacent variable directories.
+      when: aap_inventory_mode == 'local_file'
+
+    - name: Require source identity only for reviewed SCM inventories
+      ansible.builtin.assert:
+        that:
+          - aap_inventory_source is string and aap_inventory_source | length > 0
+          - aap_inventory_revision is match('^[0-9a-f]{40}$')
+        fail_msg: SCM mode requires an existing inventory source name and its expected synchronized commit SHA.
+      when: aap_inventory_mode == 'scm'
+
+    # Compare credentials without putting their values into output or extra_vars.
+    - name: Require one verified HTTPS gateway origin and authentication context
+      ansible.builtin.assert:
+        that:
+          - lookup('ansible.builtin.env', 'AAP_HOSTNAME') is match('^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$')
+          - >-
+            lookup('ansible.builtin.env', 'AAP_HOSTNAME') | regex_replace('/$', '') ==
+            lookup('ansible.builtin.env', 'CONTROLLER_HOST') | regex_replace('/$', '')
+          - lookup('ansible.builtin.env', 'AAP_TOKEN') | length > 0
+          - lookup('ansible.builtin.env', 'AAP_TOKEN') == lookup('ansible.builtin.env', 'CONTROLLER_OAUTH_TOKEN')
+          - lookup('ansible.builtin.env', 'AAP_VALIDATE_CERTS') | default('true', true) | bool
+          - lookup('ansible.builtin.env', 'CONTROLLER_VERIFY_SSL') | default('true', true) | bool
+      no_log: true
+
+    - name: Verify the platform owned organization without changing it
+      ansible.platform.organization:
+        name: "{{ aap_organization }}"
+        state: exists
+      no_log: true
+
+    - name: Read existing organization Project inventory EE and capacity
+      ansible.builtin.set_fact:
+        _cac_org: "{{ query('ansible.controller.controller_api', 'organizations', query_params={'name': aap_organization}) }}"
+        _cac_group: "{{ query('ansible.controller.controller_api', 'instance_groups', query_params={'name': aap_instance_group}) }}"
+        _cac_ee: "{{ query('ansible.controller.controller_api', 'execution_environments', query_params={'name': aap_execution_environment}) }}"
+      no_log: true
+
+    - name: Require the existing serialized Container Group and immutable EE
+      ansible.builtin.assert:
+        that:
+          - _cac_org | length == 1
+          - _cac_group | length == 1
+          - _cac_group[0].is_container_group
+          - _cac_group[0].max_concurrent_jobs == 1
+          - _cac_ee | length == 1
+          - _cac_ee[0].image == aap_execution_environment_image
+          - _cac_ee[0].organization | default(none) in [none, _cac_org[0].id]
+        fail_msg: BYOI requires a unique organization, one existing single-job Container Group and the approved EE digest.
+
+    - name: Read the reviewed Project and inventory bindings
+      ansible.builtin.set_fact:
+        _cac_project: "{{ query('ansible.controller.controller_api', 'projects', query_params={'name': aap_project, 'organization': _cac_org[0].id}) }}"
+        _cac_inventory: >-
+          {{ query('ansible.controller.controller_api', 'inventories',
+             query_params={'name': _cac_inventory_name, 'organization': _cac_org[0].id}) }}
+      no_log: true
+
+    # scm_branch is a selector (main, tag or SHA); scm_revision is the resolved
+    # commit. Review the synchronized snapshot without requiring a detached ref.
+    - name: Require a successfully synchronized reviewed automation Project
+      ansible.builtin.assert:
+        that:
+          - _cac_project | length == 1
+          - _cac_project[0].scm_revision == aap_project_revision
+          - _cac_project[0].status == 'successful'
+          - not _cac_project[0].allow_override
+          - not (_cac_project[0].scm_update_on_launch | default(false))
+        fail_msg: Synchronize the BYOI automation Project at the expected commit; disable branch overrides and launch-time updates.
+
+    - name: Require an unambiguous inventory binding for the selected mode
+      ansible.builtin.assert:
+        that:
+          - _cac_inventory | length <= 1
+          - aap_inventory_mode == 'local_file' or _cac_inventory | length == 1
+        fail_msg: Existing and SCM modes require an existing inventory in the selected organization; local_file may create it.
+
+    # Validate files in AAP's synchronized Project, not this administrator's local
+    # checkout. This prevents registering jobs against an unrelated revision.
+    - name: Verify both canonical playbooks exist in the synchronized Project
+      ansible.builtin.assert:
+        that: >-
+          ((_cac_templates | map(attribute='playbook') | list) +
+           ['ansible/playbooks/deploy.yml', 'ansible/playbooks/health-check.yml',
+            'ansible/playbooks/validate_inputs.yml',
+            'ansible/aap/playbooks/validate-targets.yml']) |
+          difference(_project_playbooks) | length == 0
+        fail_msg: Synchronize an automation Project containing the CaC deploy survey adapter and canonical Collection playbooks.
+      vars:
+        _project_playbooks: >-
+          {{ query('ansible.controller.controller_api', 'projects/' ~ (_cac_project[0].id | string) ~ '/playbooks/') | first }}
+
+    # Updating inventory or graphs while an approved/queued run exists can change
+    # what that run will consume. Inspect native AAP state; keep no custom queue.
+    - name: Initialize private workflow migration and activity checks
+      ansible.builtin.set_fact:
+        _cac_previous_workflows: []
+        _cac_busy_deployments: []
+        _cac_previous_operation_templates: []
+        cacheable: false
+
+    - name: Find the managed mutation workflows and superseded integration workflows
+      ansible.builtin.set_fact:
+        _cac_previous_workflows: >-
+          {{ _cac_previous_workflows + query('ansible.controller.controller_api', 'workflow_job_templates',
+             query_params={'name': item, 'organization': _cac_org[0].id}) }}
+        cacheable: false
+      loop:
+        - EVPN Gateway - Deploy Workflow
+        - EVPN Gateway - Add-Stretch Workflow
+        - Prod Workflow - EVPN Gateway Day-1 Initial Deploy
+        - Prod Workflow - EVPN Gateway Day-2 Reconfigure
+      no_log: true
+
+    - name: Inspect native pending queued and running workflow requests
+      ansible.builtin.set_fact:
+        _cac_busy_deployments: "{{ _cac_busy_deployments + ([item.name] if _active_jobs | length > 0 else []) }}"
+        cacheable: false
+      vars:
+        _active_jobs: >-
+          {{ query('ansible.controller.controller_api', 'workflow_job_templates/' ~ (item.id | string) ~ '/workflow_jobs/',
+             query_params={'status__in': 'new,pending,waiting,running'}, return_all=true) }}
+      loop: "{{ _cac_previous_workflows }}"
+      no_log: true
+
+    - name: Read existing operation templates without exposing their metadata
+      ansible.builtin.set_fact:
+        _cac_previous_operation_templates: >-
+          {{ _cac_previous_operation_templates + query('ansible.controller.controller_api', 'job_templates',
+             query_params={'name': item.name, 'organization': _cac_org[0].id}) }}
+        cacheable: false
+      loop: "{{ cac_job_templates }}"
+      no_log: true
+
+    - name: Include pending and running operation jobs in the activity gate
+      ansible.builtin.set_fact:
+        _cac_busy_deployments: "{{ _cac_busy_deployments + ([item.name] if _active_jobs | length > 0 else []) }}"
+        cacheable: false
+      vars:
+        _active_jobs: >-
+          {{ query('ansible.controller.controller_api', 'job_templates/' ~ (item.id | string) ~ '/jobs/',
+             query_params={'status__in': 'new,pending,waiting,running'}, return_all=true) }}
+      loop: "{{ _cac_previous_operation_templates }}"
+      no_log: true
+
+    - name: Refuse configuration changes while deployment requests are active
+      ansible.builtin.assert:
+        that: _cac_busy_deployments | length == 0
+        fail_msg: Complete or cancel pending/running EVPN jobs and workflows before changing inventory or templates; quiesce new launches and schedules.
+
+    - name: Import the local inventory through native Ansible and AAP interfaces
+      ansible.builtin.include_tasks: tasks/inventory-local.yml
+      when: aap_inventory_mode == 'local_file'
+
+    - name: Read the existing reviewed SCM inventory source
+      ansible.builtin.set_fact:
+        _cac_source: >-
+          {{ query('ansible.controller.controller_api', 'inventory_sources',
+             query_params={'name': aap_inventory_source, 'inventory': _cac_inventory[0].id}) }}
+      no_log: true
+      when: aap_inventory_mode == 'scm'
+
+    - name: Require the existing SCM source without importing or changing inventory
+      ansible.builtin.assert:
+        that:
+          - _cac_source | length == 1
+          - _cac_source[0].source == 'scm'
+          - not _cac_source[0].update_on_launch
+          - _cac_source[0].overwrite
+          - _cac_source[0].overwrite_vars
+          - _cac_source[0].source_project != _cac_project[0].id
+        fail_msg: Supply one reviewed SCM source with Overwrite and Overwrite variables enabled and launch-time updates disabled.
+      when: aap_inventory_mode == 'scm'
+
+    - name: Verify the inventory Project and latest synchronization revision
+      ansible.builtin.assert:
+        that:
+          - _inventory_project.scm_revision == aap_inventory_revision
+          - _inventory_project.status == 'successful'
+          - not (_inventory_project.allow_override | default(false))
+          - _inventory_project.scm_branch | default('') | length > 0
+          - not (_inventory_project.scm_update_on_launch | default(false))
+          - _inventory_updates | length > 0
+          - _inventory_updates[0].status == 'successful'
+          - _inventory_updates[0].scm_revision == aap_inventory_revision
+        fail_msg: Synchronize the BYOI inventory at the expected commit and disable inventory Project launch-time updates before applying CaC.
+      vars:
+        _inventory_project: "{{ query('ansible.controller.controller_api', 'projects/' ~ (_cac_source[0].source_project | string) ~ '/') | first }}"
+        _inventory_updates: >-
+          {{ query('ansible.controller.controller_api', 'inventory_updates',
+             query_params={'inventory_source': _cac_source[0].id, 'order_by': '-id', 'page_size': 1}) }}
+      when: aap_inventory_mode == 'scm'
+
+    - name: Resolve the existing native inventory writer credential
+      ansible.builtin.set_fact:
+        _cac_writer: >-
+          {{ query('ansible.controller.controller_api', 'credentials',
+             query_params={'name': cac_inventory_writer_credential, 'organization': _cac_org[0].id}) }}
+      no_log: true
+
+    - name: Require the native Platform credential for governed context validation
+      ansible.builtin.assert:
+        that:
+          - _cac_writer | length == 1
+          - _writer_type.name == 'Red Hat Ansible Automation Platform'
+        fail_msg: Create EVPN Gateway - Inventory Writer with the native Platform credential type and a narrowly scoped OAuth token.
+      vars:
+        _writer_type: "{{ query('ansible.controller.controller_api', 'credential_types/' ~ (_cac_writer[0].credential_type | string) ~ '/') | first }}"
+
+    # Shared stretch state must have a single native owner. Host/group overrides
+    # would otherwise shadow a successful inventory-level write for health jobs.
+    - name: Read explicit host and group variable ownership
+      ansible.builtin.set_fact:
+        _cac_variable_owners: >-
+          {{ query('ansible.controller.controller_api', 'inventories/' ~ (_cac_inventory_id | string) ~ '/hosts/', return_all=true) +
+             query('ansible.controller.controller_api', 'inventories/' ~ (_cac_inventory_id | string) ~ '/groups/', return_all=true) }}
+      vars:
+        _cac_inventory_id: "{{ _cac_local_inventory.id if aap_inventory_mode == 'local_file' else _cac_inventory[0].id }}"
+      no_log: true
+
+    - name: Require stretches at inventory level rather than shadowing host or group variables
+      ansible.builtin.assert:
+        that: "'stretches' not in (item.variables | default('{}', true) | from_yaml)"
+        fail_msg: Move the shared stretches list to Inventory Variables (group_vars/all.yml for the initial import); keep host-specific data in host_vars.
+      loop: "{{ _cac_variable_owners | default([]) }}"
+      no_log: true
+
+    # Bind source identity from native AAP, rather than adding Git inputs to surveys.
+    - name: Resolve the immutable runtime policy from reviewed existing resources
+      ansible.builtin.set_fact:
+        _cac_runtime:
+          cac_governed: true
+          cac_automation_revision: "{{ aap_project_revision }}"
+          cac_approval_timeout: "{{ aap_approval_timeout }}"
+          cac_inventory_source_id: "{{ _cac_source[0].id if aap_inventory_mode == 'scm' else 0 }}"
+          cac_inventory_project_id: "{{ _cac_source[0].source_project if aap_inventory_mode == 'scm' else 0 }}"
+          cac_inventory_repository: "{{ _cac_source_project.scm_url if aap_inventory_mode == 'scm' else '' }}"
+          cac_inventory_branch: "{{ _cac_source_project.scm_branch if aap_inventory_mode == 'scm' else '' }}"
+      vars:
+        _cac_source_project: >-
+          {{ (query('ansible.controller.controller_api', 'projects/' ~ (_cac_source[0].source_project | string) ~ '/') | first)
+             if aap_inventory_mode == 'scm' else {} }}
+      no_log: true
+
+    - name: Configure the deploy survey adapter and canonical read only health playbook
+      ansible.controller.job_template:
+        name: "{{ item.name }}"
+        organization: "{{ aap_organization }}"
+        project: "{{ aap_project }}"
+        inventory: "{{ _cac_inventory_name }}"
+        execution_environment: "{{ aap_execution_environment }}"
+        instance_groups: ["{{ aap_instance_group }}"]
+        prevent_instance_group_fallback: true
+        playbook: "{{ item.playbook }}"
+        credentials: >-
+          {{ ([] if item.api_only | default(false) else
+              [aap_machine_credential] + ([aap_cloud_credential] if aap_cloud_credential | length > 0 else [])) +
+             ([cac_inventory_writer_credential] if item.inventory_writer | default(false) else []) }}
+        # Key persistence belongs to the Collection (PR #73), not AAP storage
+        # settings. Clear obsolete backend variables when reapplying setup.
+        extra_vars: "{{ _cac_runtime | combine(item.extra_vars | default({})) if item.inventory_writer | default(false) else {} }}"
+        # Full-fabric operations: clear old saved limits and disable launch overrides.
+        limit: ''
+        ask_limit_on_launch: "{{ item.ask_limit_on_launch }}"
+        ask_variables_on_launch: false
+        ask_inventory_on_launch: false
+        ask_credential_on_launch: false
+        ask_execution_environment_on_launch: false
+        ask_scm_branch_on_launch: false
+        ask_tags_on_launch: false
+        ask_skip_tags_on_launch: false
+        ask_job_type_on_launch: false
+        ask_diff_mode_on_launch: false
+        ask_instance_groups_on_launch: false
+        job_slice_count: 1
+        allow_simultaneous: false
+        use_fact_cache: false
+        diff_mode: false
+        survey_enabled: "{{ item.survey_enabled }}"
+        # Disabled surveys still trigger an API update if a spec is supplied.
+        survey_spec: "{{ item.survey_spec if (item.survey_enabled | bool) else omit }}"
+        webhook_service: "{{ item.webhook_service }}"
+        state: present
+      loop: "{{ _cac_templates }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Reconcile the named health schedule including removal
+      ansible.controller.schedule:
+        name: EVPN Gateway - Scheduled Health-Check
+        organization: "{{ aap_organization }}"
+        unified_job_template: EVPN Gateway - Health-Check
+        limit: ''
+        extra_data: {}
+        rrule: "{{ aap_healthcheck_rrule if aap_healthcheck_rrule | length > 0 else omit }}"
+        enabled: true
+        state: "{{ 'present' if aap_healthcheck_rrule | length > 0 else 'absent' }}"
+
+    - name: Configure native approval workflows with optional provider webhooks
+      ansible.controller.workflow_job_template:
+        name: "{{ item.name }}"
+        organization: "{{ aap_organization }}"
+        inventory: "{{ _cac_inventory_name }}"
+        ask_variables_on_launch: false
+        ask_inventory_on_launch: false
+        ask_scm_branch_on_launch: false
+        limit: ''
+        ask_limit_on_launch: false
+        ask_tags_on_launch: false
+        ask_skip_tags_on_launch: false
+        # Clear previously configured fallback answers; only launch survey data supplies topology.
+        extra_vars: {}
+        survey_enabled: true
+        survey_spec: "{{ item.survey_spec }}"
+        # Independent launches may queue; this is not request deduplication.
+        allow_simultaneous: false
+        webhook_service: >-
+          {{ aap_webhook_service if item.webhook_enabled | default(false) and
+             aap_inventory_mode == 'scm' and aap_webhook_service | length > 0 else omit }}
+        webhook_credential: >-
+          {{ aap_webhook_credential if item.webhook_enabled | default(false) and aap_inventory_mode == 'scm' and
+             aap_webhook_service | length > 0 and aap_webhook_credential | length > 0 else omit }}
+        state: present
+      loop: "{{ _cac_workflow_specs }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: _cac_workflows
+      no_log: true
+
+    - name: Initialize nonsecret workflow resource bindings
+      ansible.builtin.set_fact:
+        _cac_workflow_bindings: []
+
+    - name: Select only workflow IDs and reviewed definitions from private results
+      ansible.builtin.set_fact:
+        _cac_workflow_bindings: "{{ _cac_workflow_bindings + [{'id': item.id, 'name': item.item.name, 'nodes': item.item.nodes}] }}"
+      loop: "{{ _cac_workflows.results }}"
+      no_log: true
+
+    - name: Refuse unreviewed workflow nodes before linking or granting access
+      ansible.builtin.assert:
+        that: _existing_nodes | map(attribute='identifier') | difference(item.nodes | map(attribute='identifier') | list) | length == 0
+        fail_msg: Review and remove unexpected nodes before reconciling this managed workflow.
+      vars:
+        _existing_nodes: >-
+          {{ query('ansible.controller.controller_api', 'workflow_job_templates/' ~ (item.id | string) ~ '/workflow_nodes/', return_all=true) }}
+      loop: "{{ _cac_workflow_bindings }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    # A fixed sync node from an earlier SCM configuration must not remain in
+    # the graph after switching back to AAP-owned inventory.
+    - name: Remove obsolete managed SCM synchronization nodes
+      ansible.controller.workflow_job_template_node:
+        identifier: sync
+        workflow_job_template: "{{ item.name }}"
+        organization: "{{ aap_organization }}"
+        state: absent
+      loop: "{{ _cac_workflow_specs }}"
+      when: aap_inventory_mode != 'scm'
+
+    # Omit all associations during creation: Controller's node module also passes
+    # them to approval-template creation, which has no edge association endpoints.
+    # Pass two manages edges on workflow nodes without an approval_node parameter.
+    - name: Instantiate workflow nodes without forward references
+      ansible.controller.workflow_job_template_node:
+        identifier: "{{ item.1.identifier }}"
+        workflow_job_template: "{{ item.0.name }}"
+        organization: "{{ aap_organization }}"
+        lookup_organization: "{{ aap_organization }}"
+        unified_job_template: "{{ item.1.unified_job_template | default(omit) }}"
+        approval_node: "{{ item.1.approval_node | default(omit) }}"
+        state: present
+      loop: "{{ _cac_workflow_specs | subelements('nodes') }}"
+      when: aap_inventory_mode == 'scm' or not (item.1.scm_only | default(false))
+      loop_control:
+        label: "{{ item.0.name }} / {{ item.1.identifier }}"
+
+    - name: Link the reviewed success only workflow graph
+      ansible.controller.workflow_job_template_node:
+        identifier: "{{ item.1.identifier }}"
+        workflow_job_template: "{{ item.0.name }}"
+        organization: "{{ aap_organization }}"
+        success_nodes: "{{ item.1.success_nodes | default([]) }}"
+        failure_nodes: "{{ item.1.failure_nodes | default([]) }}"
+        always_nodes: "{{ item.1.always_nodes | default([]) }}"
+        state: present
+      loop: "{{ _cac_workflow_specs | subelements('nodes') }}"
+      when: aap_inventory_mode == 'scm' or not (item.1.scm_only | default(false))
+      loop_control:
+        label: "{{ item.0.name }} / {{ item.1.identifier }}"
+
+    - name: Remove direct permissions outside each managed team's responsibility
+      ansible.platform.role_team_assignment:
+        team: "{{ item.team }}"
+        role_definition: "{{ item.role_definition }}"
+        assignment_objects: "{{ item.assignment_objects | selectattr('name', 'in', _cac_managed_names) | list }}"
+        state: absent
+      loop: "{{ cac_rbac_absent }}"
+      when: item.assignment_objects | selectattr('name', 'in', _cac_managed_names) | list | length > 0
+      no_log: true
+
+    - name: Reconcile native execution approval and administration grants
+      ansible.platform.role_team_assignment:
+        team: "{{ item.team }}"
+        role_definition: "{{ item.role_definition }}"
+        assignment_objects: "{{ item.assignment_objects | selectattr('name', 'in', _cac_managed_names) | list }}"
+        state: present
+      loop: "{{ cac_rbac }}"
+      when: item.assignment_objects | selectattr('name', 'in', _cac_managed_names) | list | length > 0
+      loop_control:
+        label: "{{ item.role_definition }}"
+      no_log: true
+
+    # API metadata can include webhook_key. Keep the whole response out of logs;
+    # only the nonsecret receiver URL is selected for the final summary.
+    - name: Initialize private webhook metadata for this reconciliation
+      ansible.builtin.set_fact:
+        _cac_webhook_metadata: []
+        _cac_webhook_summaries: []
+      no_log: true
+
+    - name: Read native workflow metadata without displaying webhook secrets
+      ansible.builtin.set_fact:
+        _cac_webhook_metadata: >-
+          {{ (_cac_webhook_metadata | default([])) +
+             [query('ansible.controller.controller_api', 'workflow_job_templates/' ~ (item.id | string) ~ '/') | first] }}
+      loop: "{{ _cac_workflow_bindings }}"
+      no_log: true
+
+    - name: Require a native webhook receiver link when enabling a provider
+      ansible.builtin.assert:
+        that: item.related.webhook_receiver | default('') is match('^/api/(controller/)?v2/workflow_job_templates/')
+      loop: "{{ _cac_webhook_metadata }}"
+      when: aap_inventory_mode == 'scm' and aap_webhook_service | length > 0 and item.name == 'EVPN Gateway - Deploy Workflow'
+      no_log: true
+
+    - name: Retain only nonsecret workflow names and receiver links for display
+      ansible.builtin.set_fact:
+        _cac_webhook_summaries: "{{ _cac_webhook_summaries + [{'name': item.name, 'receiver': item.related.webhook_receiver | default('')} ] }}"
+      loop: "{{ _cac_webhook_metadata }}"
+      no_log: true
+
+    # Controller 4.8's workflow module cannot accept an empty webhook_service.
+    # Use the native API only for this missing clear operation, never a receiver.
+    - name: Disable obsolete managed workflow webhooks through gateway
+      ansible.builtin.uri:
+        url: "{{ lookup('ansible.builtin.env', 'AAP_HOSTNAME') | regex_replace('/$', '') }}/api/controller/v2/workflow_job_templates/{{ item.id }}/"
+        method: PATCH
+        headers:
+          Authorization: "Bearer {{ lookup('ansible.builtin.env', 'AAP_TOKEN') }}"
+        body_format: json
+        body: {webhook_service: '', webhook_credential: null}
+        status_code: 200
+        validate_certs: true
+      loop: "{{ _cac_webhook_metadata }}"
+      when:
+        - aap_inventory_mode != 'scm' or aap_webhook_service | length == 0 or item.name != 'EVPN Gateway - Deploy Workflow'
+        - item.webhook_service | default('') | length > 0
+        - not ansible_check_mode
+      changed_when: true
+      no_log: true
+      diff: false
+
+    # Remove only the two fixed names created by earlier versions. Never infer
+    # ownership of custom names or delete unrelated workflows. Activity was
+    # checked before any inventory/template writes; launchers must stay quiesced.
+    - name: Retire superseded integration workflows after Deploy is configured
+      ansible.controller.workflow_job_template:
+        name: "{{ item.name }}"
+        organization: "{{ aap_organization }}"
+        state: absent
+      loop: "{{ _cac_previous_workflows | rejectattr('name', 'in', _cac_workflow_specs | map(attribute='name') | list) | list }}"
+      no_log: true
+
+    - name: Remove the SCM synchronization entry point when using AAP-owned inventory
+      ansible.controller.job_template:
+        name: EVPN Gateway - Inventory Sync
+        organization: "{{ aap_organization }}"
+        state: absent
+      when: aap_inventory_mode != 'scm'
+
+    - name: Display only nonsecret workflow webhook receiver URLs
+      ansible.builtin.debug:
+        msg: >-
+          {{ item.name }}: {{ (lookup('ansible.builtin.env', 'AAP_HOSTNAME') | regex_replace('/$', ''))
+             ~ (item.receiver | replace('/api/v2/', '/api/controller/v2/'))
+             if aap_inventory_mode == 'scm' and aap_webhook_service | length > 0 and item.name == 'EVPN Gateway - Deploy Workflow' else 'webhook disabled' }}
+      loop: "{{ _cac_webhook_summaries }}"
+      loop_control:
+        label: "{{ item.name }}"

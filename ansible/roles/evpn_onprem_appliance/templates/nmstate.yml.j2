@@ -33,6 +33,7 @@ interfaces: []
     ipv6: {enabled: false}
 {% endif %}
 {% if stretches | length > 0 %}
+{% if not (evpn_add_stretch | default(false)) %}
   - name: {{ trunk_interface }}
     state: up
     profile-name: {{ _evpn_onprem_appliance_trunk_profile }}
@@ -54,16 +55,35 @@ interfaces: []
       port:
         - {{ trunk_interface }}
 {% endif %}
+{% endif %}
   - name: trunk-br
+{% if not (evpn_add_stretch | default(false)) %}
     type: linux-bridge
     state: up
     profile-name: ega-bridge-trunk
     ipv4: {enabled: false}
     ipv6: {enabled: false}
+{% endif %}
     bridge:
+{% if not (evpn_add_stretch | default(false)) %}
       options:
         stp: {enabled: false}
+{% endif %}
       port:
+{% if evpn_add_stretch | default(false) %}
+{% set tags = namespace(items=_evpn_onprem_appliance_trunk_tags | list) %}
+{% for s in evpn_stretch_additions | default([evpn_requested_stretch]) %}
+{% if s.vlan not in (_evpn_onprem_appliance_trunk_tags | map(attribute='id') | list) %}
+{% set tags.items = tags.items + [{'id': s.vlan}] %}
+{% endif %}
+{% endfor %}
+{% for port in _evpn_onprem_appliance_bridge_ports %}
+{% if port.name == _evpn_onprem_appliance_trunk_port %}
+{% set port = port | combine({'vlan': port.vlan | combine({'trunk-tags': tags.items})}) %}
+{% endif %}
+        - {{ port | to_json }}
+{% endfor %}
+{% else %}
         - name: {{ _evpn_onprem_appliance_trunk_port }}
           vlan:
             mode: trunk
@@ -71,13 +91,16 @@ interfaces: []
 {% for s in stretches %}
               - id: {{ s.vlan }}
 {% endfor %}
-{% for s in stretches %}
+{% endif %}
+{% for s in (evpn_stretch_additions | default([evpn_requested_stretch]) if evpn_add_stretch | default(false) else stretches) %}
+{% if not (evpn_add_stretch | default(false)) or ('vxlan' ~ (10000 + s.vlan)) not in (_evpn_onprem_appliance_bridge_ports | map(attribute='name') | list) %}
         - name: vxlan{{ 10000 + s.vlan }}
           vlan:
             mode: access
             tag: {{ s.vlan }}
+{% endif %}
 {% endfor %}
-{% for s in stretches %}
+{% for s in (evpn_stretch_additions | default([evpn_requested_stretch]) if evpn_add_stretch | default(false) else stretches) %}
 {% set vni = 10000 + s.vlan %}
   - name: trunk.{{ s.vlan }}
     type: vlan

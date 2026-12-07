@@ -18,6 +18,19 @@ Rechecked on 2026-10-16 against main `7d7b39c`, after collection
 | Tools | `Dockerfile.ci` pins ansible-core, ansible-lint, yamllint, ansible-builder and the four Galaxy dependencies, installs markdownlint-cli2 from `ci/markdownlint/package-lock.json`, and installs Git from the base repositories. Local `make` builds and runs the same image; `USE_IMAGE=0` uses host tools. `Dockerfile.root` is unused (#13 removes it); do not pin tools there |
 | Open | Ruff [#18](https://github.com/openshift/evpn-gateway-appliance/pull/18), ShellCheck [#19](https://github.com/openshift/evpn-gateway-appliance/pull/19) and Hadolint [#20](https://github.com/openshift/evpn-gateway-appliance/pull/20) (drafts), image sources [#16](https://github.com/openshift/evpn-gateway-appliance/pull/16) (opened 2026-10-15; [#6](https://github.com/openshift/evpn-gateway-appliance/pull/6) is on hold), `Dockerfile.root` removal [#13](https://github.com/openshift/evpn-gateway-appliance/pull/13) |
 
+The AAP integration adds `check-cac` to `check`: pytest exercises CaC rendering,
+UI input adaptation, target scope, direct RBAC assignments and scheduling through
+synthetic boundaries. The same `test/cac/` suite covers native inventory writeback,
+approval artifacts, stale contexts, repeated additions and failed apply/save paths.
+No separate product-filter or unit-test framework is required by AAP. WireGuard key recovery belongs to the Collection change in
+[PR #73](https://github.com/openshift/evpn-gateway-appliance/pull/73), not a second
+AAP Secret backend. The suite also builds and installs
+the Collection to verify that the supported `aap/` administration layer ships with
+its configuration, adapters and documentation while lab content stays excluded.
+It uses the pytest pin
+already in `Dockerfile.ci`, needs no AAP/Kubernetes credentials and writes only to
+temporary directories. It does not qualify real AAP execution or gateway behavior.
+
 Known limits of the current checks:
 
 - `check-public-safe.py` skips missing inputs, files over 2,000,000 bytes, known binary

@@ -1,0 +1,170 @@
+---
+# Product validation remains in the Collection. This adapter only combines a
+# reviewed existing baseline with approved additions and selects persistence.
+- name: Construct an additive target from the authoritative existing state
+  when: cac_inventory_action == 'prepare'
+  block:
+    # SCM already contains the reviewed target. Native successful job artifacts
+    # retain the previously applied state; subtracting the requested VLAN from
+    # the new target would invent a baseline and could hide destructive edits.
+    - name: Read the most recent successful managed mutation for the SCM baseline
+      ansible.builtin.uri:
+        url: >-
+          {{ _cac_api }}/jobs/?{{ {'inventory': _cac_job.inventory, 'project': _cac_job.project,
+             'status': 'successful', 'order_by': '-id', 'page_size': 1,
+             'job_template__name__in': 'EVPN Gateway - Deploy,EVPN Gateway - Add-Stretch'} | urlencode }}
+        headers:
+          Authorization: "Bearer {{ lookup('ansible.builtin.env', 'CONTROLLER_OAUTH_TOKEN') }}"
+        unredirected_headers: [Authorization]
+        validate_certs: true
+        return_content: true
+      register: _cac_applied_jobs
+      when: _cac_is_scm
+      no_log: true
+
+    - name: Resolve optional successful-run evidence for an SCM additive request
+      ansible.builtin.set_fact:
+        _cac_applied_state: "{{ (_cac_applied_jobs.json.results | first | default({})).get('artifacts', {}).get('cac_applied_state', {}) }}"
+      when: _cac_is_scm
+
+    - name: Preserve the target binding when successful-run evidence exists
+      ansible.builtin.assert:
+        that:
+          - _cac_applied_state.inventory == _cac_job.inventory
+          - _cac_applied_state.targets == _cac_target_models
+          - _cac_applied_state.workload_peers | default(_cac_workload_peers) == _cac_workload_peers
+          - _cac_applied_state.workload_peer_source | default(_cac_workload_peer_source) == _cac_workload_peer_source
+        fail_msg: >-
+          SCM Add-Stretch cannot change the previously applied targets or shared settings.
+      when: _cac_is_scm and _cac_applied_state | length > 0
+
+    - name: Use successful-run evidence or the reviewed Git baseline for SCM preservation
+      ansible.builtin.set_fact:
+        _cac_existing_stretches: "{{ _cac_applied_state.target | default(_cac_inventory_variables.aap_add_stretch_baseline | default([])) }}"
+      when: _cac_is_scm
+
+    # Existing fabrics need no mutating enrollment run. If native job evidence is
+    # unavailable, Git must explicitly supply the reviewed before-state; never
+    # guess it by subtracting a survey VLAN from the target or inspecting drift.
+    - name: Require an authoritative existing-state baseline
+      ansible.builtin.assert:
+        that:
+          - _cac_existing_stretches is sequence
+          - _cac_existing_stretches is not string
+          - _cac_existing_stretches is not mapping
+          - _cac_existing_stretches | length > 0
+        fail_msg: Supply the reviewed existing stretches as aap_add_stretch_baseline in inventory Git when successful-run evidence is unavailable.
+
+    - name: Require every requested addition field
+      ansible.builtin.assert:
+        that:
+          - vars[item] is defined
+          - vars[item] is not none
+          - vars[item] | string | trim | length > 0
+        fail_msg: Complete all five Add-Stretch survey questions.
+      loop:
+        - aap_survey_stretch_vlan
+        - aap_survey_stretch_name
+        - aap_survey_stretch_subnet
+        - aap_survey_stretch_gateway
+        - aap_survey_stretch_cloud_gateway
+
+    - name: Map the flat survey into the existing Collection stretch schema
+      ansible.builtin.set_fact:
+        _cac_addition: >-
+          {{ {'vlan': aap_survey_stretch_vlan | int, 'name': aap_survey_stretch_name,
+              'subnet': aap_survey_stretch_subnet, 'onprem_gateway': aap_survey_stretch_gateway,
+              'cloud_gateway': aap_survey_stretch_cloud_gateway} }}
+
+    - name: Reject changing an existing VLAN through Add-Stretch
+      ansible.builtin.assert:
+        that: _matches | length == 0 or _matches == [_cac_addition]
+        fail_msg: This VLAN already has different desired settings; Add-Stretch cannot modify an existing stretch.
+      vars:
+        _matches: "{{ _cac_existing_stretches | selectattr('vlan', 'equalto', _cac_addition.vlan) | list }}"
+
+    - name: Construct the complete target without modifying any existing definition
+      ansible.builtin.set_fact:
+        _cac_stretch_target: >-
+          {{ (_cac_inventory_variables.stretches if _cac_is_scm else
+              ((_cac_existing_stretches | rejectattr('vlan', 'equalto', _cac_addition.vlan) | list) +
+               [_cac_addition])) | sort(attribute='vlan') }}
+
+    - name: Preserve every baseline definition in the reviewed complete SCM target
+      ansible.builtin.assert:
+        that:
+          - _cac_existing_stretches | difference(_cac_stretch_target) | length == 0
+          - _cac_addition in _cac_stretch_target
+        fail_msg: >-
+          Review the complete existing state plus this exact addition in Git;
+          SCM Add-Stretch cannot remove or change existing stretches.
+      when: _cac_is_scm
+
+    # Independent Git additions are part of the complete reviewed target, not
+    # permission to reuse an older approval. Publish all of them in the context.
+    - name: Select all additions requiring validation and approved execution
+      ansible.builtin.set_fact:
+        _cac_additions: >-
+          {{ ((_cac_stretch_target | rejectattr('vlan', 'in', _cac_existing_stretches | map(attribute='vlan') | list) | list)
+              + [_cac_addition]) | unique(attribute='vlan') | sort(attribute='vlan') }}
+
+- name: Recheck the approved state and save only AAP-owned desired state
+  when: cac_inventory_action in ['persist', 'check']
+  block:
+    - name: Re-resolve the SCM branch before the final mutation or evidence boundary
+      ansible.builtin.include_tasks: scm.yml
+      vars:
+        cac_scm_action: check
+      when: _cac_is_scm | default(false)
+
+    - name: Reject a revision change even when inventory content is identical
+      ansible.builtin.assert:
+        that: _cac_inventory_revision == _cac_stretch_context.inventory_revision
+        fail_msg: The reviewed inventory revision changed; relaunch validation and approval.
+      when: _cac_is_scm | default(false)
+
+    # Read the same metadata again immediately before persisting. The native single-
+    # job Container Group serializes integration writers; administrators must quiesce
+    # external writers because Controller does not provide a cross-API transaction.
+    - name: Recheck the native inventory snapshot before approval or mutation
+      ansible.builtin.uri:
+        url: "{{ _cac_api }}/inventories/{{ _cac_job.inventory }}/script/?hostvars=1"
+        headers: &api_auth
+          Authorization: "Bearer {{ lookup('ansible.builtin.env', 'CONTROLLER_OAUTH_TOKEN') }}"
+        unredirected_headers: [Authorization]
+        validate_certs: true
+        return_content: true
+      register: _cac_inventory_recheck
+      no_log: true
+
+    - name: Reject an inventory change during this job
+      ansible.builtin.assert:
+        that: (_cac_inventory_recheck.json | to_json(sort_keys=true) | hash('sha256')) == _cac_inventory_digest
+        fail_msg: Inventory changed during validation; relaunch the workflow for fresh validation and approval.
+
+    - name: Reobserve workload peers at the final read-only boundary
+      ansible.builtin.include_tasks: workload-peers.yml
+      vars:
+        cac_peer_action: check
+      when: cac_inventory_action == 'check'
+
+    # Save only after canonical health succeeds. If a rollout or API save fails,
+    # the native workflow retains the approved request; retry that same addition.
+    - name: Save the approved complete target in native AAP inventory
+      ansible.builtin.uri:
+        url: "{{ _cac_api }}/inventories/{{ _cac_job.inventory }}/"
+        method: PATCH
+        headers: *api_auth
+        unredirected_headers: [Authorization]
+        validate_certs: true
+        body_format: json
+        body:
+          variables: "{{ _cac_inventory_variables | combine({'stretches': _cac_stretch_target}) | to_json }}"
+        status_code: 200
+      when:
+        - cac_inventory_action == 'persist'
+        - not (_cac_is_scm | default(false))
+        - not (evpn_validate_only | default(false) | bool)
+        - _cac_inventory_variables.stretches | sort(attribute='vlan') != _cac_stretch_target
+      no_log: true
+      diff: false
