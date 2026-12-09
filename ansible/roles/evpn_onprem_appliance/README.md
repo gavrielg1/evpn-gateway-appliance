@@ -83,6 +83,9 @@ The relay derives the appliance neighbors from inventory and enables BFD.
 
 ## Additive deployment
 
+Additive deployment currently supports WireGuard only; IPsec and direct-connect
+are rejected during input validation, before live checks or host changes.
+
 The shared Collection Deploy playbook supports `evpn_add_stretch: true` with a
 complete `stretches` target and `evpn_requested_stretch`. An optional
 `evpn_stretch_additions` list includes independent reviewed pending additions

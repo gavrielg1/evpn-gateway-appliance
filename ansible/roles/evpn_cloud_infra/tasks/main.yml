@@ -58,7 +58,7 @@
 # interface/service state and all other WireGuard configuration.
 - name: Extend the existing WireGuard peer without restarting its interface
   ansible.builtin.include_tasks: add_stretch_wireguard.yml
-  when: evpn_add_stretch | default(false) | bool
+  when: tunnel.type == 'wireguard' and evpn_add_stretch | default(false) | bool
 
 - name: Clean up any stale VXLAN/bridge interfaces
   ansible.builtin.shell: |

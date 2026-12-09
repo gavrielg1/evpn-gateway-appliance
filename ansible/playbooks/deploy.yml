@@ -34,14 +34,10 @@
         - not (evpn_preflight_complete | default(false) | bool)
         - "'onprem_appliances' in group_names"
 
-    # stretches is the Collection's existing input; pre-health excludes the pending VNI.
-    - name: Check existing service health without requiring the new VNI yet # noqa: var-naming[no-role-prefix]
+    # The health role excludes pending VNIs during additive validation.
+    - name: Check existing service health without requiring the new VNI yet
       ansible.builtin.include_role:
         name: evpn_health_check
-      vars:
-        stretches: >-
-          {{ evpn_existing_stretches | rejectattr('vlan', 'in',
-             evpn_stretch_additions | default([evpn_requested_stretch]) | map(attribute='vlan') | list) | list }}
       when:
         - evpn_add_stretch | default(false) | bool
         - not (evpn_preflight_complete | default(false) | bool)

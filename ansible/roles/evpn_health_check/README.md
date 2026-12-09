@@ -10,6 +10,11 @@ schema (`stretches`, `tunnel`).
 
 No infrastructure changes are made by this role.
 
+Per-VNI checks use the complete `stretches` target. During additive validation
+(`evpn_add_stretch: true` and `evpn_validate_only: true`), pending additions are
+excluded so pre-health checks only existing services, including when `stretches`
+is supplied as extra-vars. Post-deployment health checks the complete target.
+
 ## Workload peers
 
 Infra relay checks iterate the `cloud_workload` inventory group: BGP

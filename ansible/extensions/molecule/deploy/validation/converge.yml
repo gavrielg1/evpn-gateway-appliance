@@ -40,6 +40,40 @@
       loop_control:
         label: "{{ item.item }}"
 
+    # Reject the mode/transport combination even without requested-stretch fields.
+    # Exercise standalone validation as well as the shared deployment entry point.
+    - name: Reject unsupported additive transports during input validation
+      ansible.builtin.command:
+        argv:
+          - ansible-playbook
+          - -i
+          - "{{ playbook_dir }}/inventory.yml"
+          - "network.evpn_gateway.{{ item.0 }}"
+          - --extra-vars
+          - >-
+            {{ {'_invalid_group': 'none', '_transport': item.1, 'evpn_add_stretch': true} | to_json }}
+      environment:
+        ANSIBLE_NOCOLOR: "1"
+        ANSIBLE_STDOUT_CALLBACK: default
+      loop: "{{ ['deploy', 'validate_inputs'] | product(['ipsec', 'direct-connect']) | list }}"
+      register: _additive_transport_deploys
+      changed_when: false
+      failed_when: false
+
+    - name: Unsupported Add-Stretch requests failed at the transport gate
+      ansible.builtin.assert:
+        that:
+          - item.rc != 0
+          - (item.stdout ~ item.stderr) is search('Add-Stretch currently supports WireGuard only')
+          - item.stdout is search('PLAY \[Validate the additive transport inputs\]')
+          - item.stdout is not search('PLAY \[Validate the infra relay inputs\]')
+          - item.stdout is not search('PLAY \[Validate the on-prem appliance inputs\]')
+          - item.stdout is not search('PLAY \[Deploy ')
+          - (item.stdout ~ item.stderr) is not search('UNREACHABLE!')
+      loop: "{{ _additive_transport_deploys.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
     # The selector is global, not a per-role capability declaration. Both preflights must accept
     # the same IPsec configuration. /bin/false stops all deployment connections before mutation.
     - name: Run deployment with one shared IPsec configuration

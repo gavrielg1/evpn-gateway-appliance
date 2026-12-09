@@ -161,15 +161,25 @@
   changed_when: false
   when: "'onprem_appliances' in group_names"
 
-- name: "HEALTH [onprem]: remote VTEP present per VNI"
-  ansible.builtin.shell: >
-    set -o pipefail;
-    podman exec frr vtysh -c "show evpn vni {{ 10000 + item.vlan }}" |
-    grep -A1 "Remote VTEPs" | grep -oP '\d+\.\d+\.\d+\.\d+'
-  register: _evpn_health_check_remote_vtep
-  changed_when: false
-  failed_when: _evpn_health_check_remote_vtep.stdout == ""
-  loop: "{{ stretches }}"
-  loop_control:
-    label: "VNI {{ 10000 + item.vlan }} ({{ item.name }})"
-  when: "'onprem_appliances' in group_names"
+- name: "HEALTH: Per-stretch checks"
+  vars:
+    # Filter the resolved input instead of overriding stretches supplied as extra-vars.
+    _evpn_health_check_stretches: >-
+      {{ (evpn_existing_stretches | default(stretches)
+          | rejectattr('vlan', 'in',
+              evpn_stretch_additions | default([evpn_requested_stretch]) | map(attribute='vlan') | list) | list)
+         if (evpn_add_stretch | default(false) | bool and evpn_validate_only | default(false) | bool)
+         else stretches }}
+  block:
+    - name: "HEALTH [onprem]: remote VTEP present per VNI"
+      ansible.builtin.shell: >
+        set -o pipefail;
+        podman exec frr vtysh -c "show evpn vni {{ 10000 + item.vlan }}" |
+        grep -A1 "Remote VTEPs" | grep -oP '\d+\.\d+\.\d+\.\d+'
+      register: _evpn_health_check_remote_vtep
+      changed_when: false
+      failed_when: _evpn_health_check_remote_vtep.stdout == ""
+      loop: "{{ _evpn_health_check_stretches }}"
+      loop_control:
+        label: "VNI {{ 10000 + item.vlan }} ({{ item.name }})"
+      when: "'onprem_appliances' in group_names"

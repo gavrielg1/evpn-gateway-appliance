@@ -1743,19 +1743,28 @@ class ActionModule(ActionBase):
         assert 'changed=0' in result.stdout
 
 
-@pytest.mark.parametrize('case', ['same', 'added', 'removed', 'address'])
-def test_collection_add_stretch_preserves_deployed_workload_neighbors(tmp_path, case):
-    """Real additive tasks reject peer topology changes before any write command."""
+@pytest.mark.parametrize('case', [
+    'same', 'added', 'removed', 'address', 'saved-match', 'saved-comments',
+    'saved-mismatch', 'saved-multiple-peers', 'saved-duplicate-key', 'saved-key-outside-peer',
+    'saved-missing-allowed-ips', 'saved-duplicate-allowed-ips', 'saved-indented-allowed-ips',
+    'saved-allowed-ips-outside-peer',
+])
+def test_collection_add_stretch_preserves_live_and_saved_peers_before_writes(tmp_path, case):
+    """Real additive guards reject topology/config drift before any of the three writers."""
     plugins = tmp_path / 'collections/ansible_collections/test/native/plugins'
     (plugins / 'action').mkdir(parents=True)
     (plugins / 'modules').mkdir()
     (plugins / 'modules/command.py').write_text('# host-command boundary\n')
     (plugins / 'action/command.py').write_text("""
-import os
+import base64, json, os
+from pathlib import Path
 from ansible.plugins.action import ActionBase
 class ActionModule(ActionBase):
     def run(self, tmp=None, task_vars=None):
         args = self._task.args
+        if 'src' in args:
+            assert args['src'] == '/etc/wireguard/wg0.conf'
+            return {'changed': False, 'content': base64.b64encode(Path(os.environ['WG_SAVED_CONFIG']).read_bytes()).decode()}
         if args.get('argv', [])[-1:] == ['show running-config']:
             peers = ['192.0.2.30']
             case = os.environ['PEER_TOPOLOGY_CASE']
@@ -1768,7 +1777,15 @@ class ActionModule(ActionBase):
         elif args.get('argv') == ['ip', '-j', '-4', 'route', 'show', 'table', 'main']:
             output = '[]'
         else:
-            return {'failed': True, 'msg': 'Unexpected mutation at read-only boundary'}
+            argv = args.get('argv', [])
+            if argv[:2] == ['wg', 'set']: operation = 'live-allowed-ips'
+            elif argv[:3] == ['ip', 'route', 'add']: operation = 'route'
+            elif args.get('path') == '/etc/wireguard/wg0.conf': operation = 'saved-config'
+            else: return {'failed': True, 'msg': 'Unexpected command or writer'}
+            path = Path(os.environ['WG_WRITES'])
+            writes = json.loads(path.read_text()) if path.exists() else []
+            path.write_text(json.dumps(writes + [operation]))
+            output = ''
         return {'changed': False, 'rc': 0, 'stdout': output, 'stdout_lines': output.splitlines()}
 """)
     tasks = tmp_path / 'routing.yml'
@@ -1781,16 +1798,42 @@ class ActionModule(ActionBase):
             if 'ansible.builtin.command' in task:
                 command = task.pop('ansible.builtin.command')
                 task['test.native.command'] = {'argv': shlex.split(command)} if isinstance(command, str) else command
+            for module in ['ansible.builtin.slurp', 'ansible.builtin.lineinfile']:
+                if module in task:
+                    task['test.native.command'] = task.pop(module)
             for key in ['block', 'rescue', 'always']:
                 record_commands(task.get(key, []))
 
     record_commands(recorded)
     tasks.write_text(yaml.safe_dump(recorded))
+    saved = '[Interface]\nPrivateKey = SYNTHETIC-PRIVATE-KEY\n[Peer]\nPublicKey = fixture-key\nAllowedIPs = 192.0.2.1/32, 198.51.100.0/24\n'
+    if case == 'saved-mismatch':
+        saved = saved.replace('fixture-key', 'other-key')
+    elif case == 'saved-multiple-peers':
+        saved += '[Peer]\nPublicKey = other-key\nAllowedIPs = 203.0.113.0/24\n'
+    elif case == 'saved-duplicate-key':
+        saved += 'PublicKey = other-key\n'
+    elif case == 'saved-key-outside-peer':
+        saved = saved.replace('PublicKey = fixture-key\n', '').replace('[Interface]\n', '[Interface]\nPublicKey = fixture-key\n')
+    elif case == 'saved-comments':
+        saved = '# [Peer]\n# PublicKey = ignored\n' + saved.replace('[Peer]', '[Peer] # saved peer').replace('fixture-key', 'fixture-key # comment')
+    elif case == 'saved-missing-allowed-ips':
+        saved = saved[:saved.index('AllowedIPs')]
+    elif case == 'saved-duplicate-allowed-ips':
+        saved += ' AllowedIPs = 203.0.113.0/24\n'
+    elif case == 'saved-indented-allowed-ips':
+        saved = saved.replace('AllowedIPs', ' AllowedIPs')
+    elif case == 'saved-allowed-ips-outside-peer':
+        saved = saved.replace('[Peer]\n', 'AllowedIPs = 192.0.2.1/32\n[Peer]\n')
+        saved = saved[:saved.rindex('AllowedIPs')]
+    config = tmp_path / 'wg0.conf'
+    config.write_text(saved)
+    writes = tmp_path / 'writes.json'
     addition = {'subnet': '203.0.113.0/24'}
     play = tmp_path / 'preflight.yml'
     play.write_text(yaml.safe_dump([{
         'hosts': 'relay', 'connection': 'local', 'gather_facts': False,
-        'vars': {'evpn_validate_only': True, 'bgp': {'workload_asn': 65003},
+        'vars': {'evpn_validate_only': not case.startswith('saved-'), 'bgp': {'workload_asn': 65003},
                  'tunnel': {'onprem_ip': '192.0.2.1'},
                  'stretches': [{'subnet': '198.51.100.0/24'}, addition], 'evpn_requested_stretch': addition},
         'tasks': [{'ansible.builtin.include_tasks': str(tasks)}],
@@ -1802,12 +1845,20 @@ class ActionModule(ActionBase):
     }}}))
     env = os.environ | {'ANSIBLE_HOME': str(tmp_path / 'home'), 'ANSIBLE_LOCAL_TEMP': str(tmp_path / 'tmp'),
                         'ANSIBLE_LOG_PATH': '/dev/null', 'ANSIBLE_COLLECTIONS_PATH': str(tmp_path / 'collections'),
-                        'PEER_TOPOLOGY_CASE': case}
+                        'PEER_TOPOLOGY_CASE': case, 'WG_SAVED_CONFIG': str(config), 'WG_WRITES': str(writes)}
     result = subprocess.run(['ansible-playbook', '-i', str(inventory), str(play)], env=env,
                             cwd=tmp_path, capture_output=True, text=True, timeout=30)
-    if case == 'same':
+    assert 'SYNTHETIC-PRIVATE-KEY' not in result.stdout + result.stderr
+    operations = json.loads(writes.read_text()) if writes.exists() else []
+    if case in {'same', 'saved-match', 'saved-comments', 'saved-indented-allowed-ips'}:
         assert_success(result)
-        assert 'changed=0' in result.stdout
+        assert operations == ([] if case == 'same' else ['live-allowed-ips', 'route', 'saved-config'])
+        if case == 'same':
+            assert 'changed=0' in result.stdout
     else:
         assert result.returncode != 0
-        assert 'Add-Stretch cannot change relay workload neighbors' in result.stdout
+        assert not operations
+        if case.startswith('saved-'):
+            assert 'Require the saved WireGuard peer to match the live peer' in result.stdout
+        else:
+            assert 'Add-Stretch cannot change relay workload neighbors' in result.stdout

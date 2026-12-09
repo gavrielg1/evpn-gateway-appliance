@@ -39,6 +39,31 @@
       vars:
         _evpn_allowed: "{{ [tunnel.onprem_ip ~ '/32'] + (stretches | map(attribute='subnet') | list) }}"
 
+    - name: Read the saved WireGuard configuration before changes
+      ansible.builtin.slurp:
+        src: /etc/wireguard/wg0.conf
+      register: _evpn_cloud_infra_saved_wg
+      no_log: true
+
+    # A single matching peer and one unambiguous setting keep lineinfile scoped
+    # to the live peer. Reject unsupported layouts instead of updating another peer.
+    - name: Require the saved WireGuard peer to match the live peer
+      ansible.builtin.assert:
+        that:
+          - _evpn_cloud_infra_saved_peers | length == 1
+          - >-
+            (_evpn_cloud_infra_saved_peers[0] |
+             regex_findall('(?m)^[ \t]*PublicKey[ \t]*=[ \t]*(\S+)[ \t]*\r?$')) ==
+            [(_evpn_cloud_infra_stretch_peer.stdout | replace(',', ' ')).split()[0]]
+          - _evpn_cloud_infra_saved_config | regex_findall('(?m)^[ \t]*AllowedIPs[ \t]*=') | length == 1
+          - _evpn_cloud_infra_saved_peers[0] | regex_findall('(?m)^[ \t]*AllowedIPs[ \t]*=') | length == 1
+        fail_msg: Add-Stretch requires one saved peer matching the live peer and one AllowedIPs setting in that peer.
+      vars:
+        _evpn_cloud_infra_saved_config: "{{ _evpn_cloud_infra_saved_wg.content | b64decode | regex_replace('(?m)#.*$', '') }}"
+        _evpn_cloud_infra_saved_peers: >-
+          {{ _evpn_cloud_infra_saved_config | regex_findall('(?ms)^[ \t]*\[Peer\][ \t]*\r?\n(.*?)(?=^[ \t]*\[|\Z)') }}
+      no_log: true
+
     - name: Inspect routes for a collision with the requested subnet
       ansible.builtin.command: ip -j -4 route show table main
       register: _evpn_cloud_infra_stretch_routes_read
@@ -77,7 +102,7 @@
         - name: Persist the same complete prefix list for subsequent boots
           ansible.builtin.lineinfile:
             path: /etc/wireguard/wg0.conf
-            regexp: '^AllowedIPs\s*='
+            regexp: '^[ \t]*AllowedIPs[ \t]*='
             line: "AllowedIPs = {{ ([tunnel.onprem_ip ~ '/32'] + (stretches | map(attribute='subnet') | list)) | join(', ') }}"
             create: false
             mode: '0600'

@@ -121,7 +121,7 @@ check-ansible: check-ansible-lint check-ansible-syntax check-ansible-build check
 # pytest is already pinned in Dockerfile.ci; do not create caches in the source tree.
 .PHONY: check-cac
 check-cac:
-	PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -p no:cacheprovider test/cac/test_configuration.py
+	PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -p no:cacheprovider test/aap/test_configuration.py
 
 .PHONY: check-ansible-lint
 check-ansible-lint:
