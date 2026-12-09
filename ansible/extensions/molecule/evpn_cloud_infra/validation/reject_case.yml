@@ -1,5 +1,12 @@
 ---
 # Run each negative case through both the normal role and its read-only validation entry point.
+- name: Set the workload peer address for this validation case
+  ansible.builtin.add_host:
+    name: workload-inputs
+    groups: cloud_workload
+    private_ip: "{{ _case.workload_private_ip | default('192.0.2.30') }}"
+  changed_when: false
+
 - name: "Reject {{ _case.description }} through {{ _entry_point }}"
   block:
     - name: "Apply {{ _entry_point }} with {{ _case.description }}"

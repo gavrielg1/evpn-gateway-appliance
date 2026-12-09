@@ -70,7 +70,9 @@ def test_workflow_graphs_are_success_only_and_approval_gated():
     for workflow, operation in zip(data['cac_workflows'], ['deploy', 'add-stretch']):
         nodes = {node['identifier']: node for node in workflow['nodes']}
         assert set(nodes) == {'sync', 'approval', operation, 'preflight'}
-        assert nodes['approval']['success_nodes'] == [operation]
+        assert {name: node.get('success_nodes', []) for name, node in nodes.items()} == {
+            'sync': ['preflight'], 'preflight': ['approval'], 'approval': [operation], operation: [],
+        }
         assert workflow['webhook_enabled'] is (operation == 'deploy')
         for node in nodes.values():
             assert ('approval_node' in node) != ('unified_job_template' in node)
@@ -87,6 +89,60 @@ def test_rbac_uses_native_controller_content_types():
         for target in grant['assignment_objects']:
             assert target['type'] in {'awx.jobtemplate', 'awx.workflowjobtemplate'}
             assert target['organization'] == '{{ aap_organization }}'
+
+
+@pytest.mark.parametrize('operation,preflight,flag,owner', [
+    ('deploy', False, None, None), ('deploy', True, None, None),
+    ('add-stretch', False, None, None), ('add-stretch', True, None, None),
+    ('deploy', False, 'evpn_validate_only', 'all'),
+    ('deploy', False, 'evpn_add_stretch', 'all'),
+    ('add-stretch', False, 'evpn_validate_only', 'all'),
+    ('deploy', False, 'evpn_validate_only', 'appliance'),
+    ('deploy', False, 'evpn_add_stretch', 'appliance'),
+    ('add-stretch', False, 'evpn_validate_only', 'relay'),
+    ('deploy', True, 'evpn_preflight_complete', 'all'),
+    ('add-stretch', True, 'evpn_preflight_complete', 'appliance'),
+])
+def test_native_job_mode_rejects_inventory_control_flags(tmp_path, operation, preflight, flag, owner):
+    guard = next(task for task in load(CAC / 'tasks/execution-context.yml')
+                 if task['name'] == 'Reject inventory overrides of the configured execution mode')
+    job_vars = {'evpn_add_stretch': True} if operation == 'add-stretch' else {}
+    if preflight:
+        job_vars['evpn_validate_only'] = True
+    job_vars['test_secret'] = 'SYNTHETIC-JOB-SECRET'
+    inputs = tmp_path / 'inputs.json'
+    inputs.write_text(json.dumps(job_vars))
+    data = {'all': {'vars': {}, 'children': {
+        'cloud_infra': {'hosts': {'relay': {}}},
+        'onprem_appliances': {'hosts': {'appliance': {}}},
+    }}}
+    if flag:
+        if owner == 'all':
+            data['all']['vars'][flag] = True
+        else:
+            group = 'cloud_infra' if owner == 'relay' else 'onprem_appliances'
+            data['all']['children'][group]['hosts'][owner][flag] = True
+    inventory = tmp_path / 'hosts.yml'
+    inventory.write_text(yaml.safe_dump(data))
+    marker = tmp_path / 'after-guard'
+    play = tmp_path / 'guard.yml'
+    play.write_text(yaml.safe_dump([{
+        'hosts': 'localhost', 'connection': 'local', 'gather_facts': False,
+        'vars': {'_cac_job': {'extra_vars': json.dumps(job_vars)}},
+        'tasks': [guard, {'ansible.builtin.copy': {
+            'dest': str(marker), 'content': 'guard passed', 'mode': '0600'}}],
+    }]))
+    env = os.environ | {'ANSIBLE_HOME': str(tmp_path / 'home'), 'ANSIBLE_LOCAL_TEMP': str(tmp_path / 'tmp'),
+                        'ANSIBLE_REMOTE_TEMP': str(tmp_path / 'remote'), 'ANSIBLE_LOG_PATH': '/dev/null'}
+    result = subprocess.run(['ansible-playbook', '-i', str(inventory), str(play), '-e', '@' + str(inputs)],
+                            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=25)
+    assert 'SYNTHETIC-JOB-SECRET' not in result.stdout + result.stderr
+    if flag:
+        assert result.returncode != 0
+        assert not marker.exists()
+    else:
+        assert_success(result)
+        assert marker.exists()
 
 
 def requirement_lines(path):
@@ -506,6 +562,10 @@ appliance-a ansible_host=192.0.2.20
     'missing-all', 'missing-asn', 'blank-asn', 'blank-stretches', 'null-address',
     'inventory-mismatch', 'inventory-missing-state', 'inventory-host-mismatch', 'reordered-stretches',
     'no-mtu', 'safe-mtu', 'missing-workload', 'missing-peer-ip', 'blank-peer-ip', 'invalid-peer-ip-type',
+    'missing-cloud-gateway', 'blank-cloud-gateway', 'whitespace-cloud-gateway',
+    'null-cloud-gateway', 'numeric-cloud-gateway', 'missing-second-cloud-gateway',
+    'missing-relay-reference', 'unknown-relay-reference', 'missing-relay-address',
+    'blank-relay-address', 'null-relay-address', 'numeric-relay-address', 'hostname-relay-address',
 ])
 def test_survey_adapter_maps_inputs_and_stops_invalid_requests_before_deploy(tmp_path, case):
     """Run the real adapter with a recording canonical-playbook boundary, no hosts/API."""
@@ -575,6 +635,16 @@ class CallbackModule(CallbackBase):
                                    'onprem_gateway': '203.0.113.1', 'cloud_gateway': '203.0.113.2'})
     if case == 'literal-template':
         model['stretches'][0]['name'] = '{{ 7 * 7 }}'
+    if case == 'missing-second-cloud-gateway':
+        model['stretches'].append({'vlan': 200, 'name': 'second-stretch', 'subnet': '203.0.113.0/24',
+                                  'onprem_gateway': '203.0.113.1'})
+    elif case == 'missing-cloud-gateway':
+        del model['stretches'][0]['cloud_gateway']
+    elif case in {'blank-cloud-gateway', 'whitespace-cloud-gateway', 'null-cloud-gateway', 'numeric-cloud-gateway'}:
+        model['stretches'][0]['cloud_gateway'] = {
+            'blank-cloud-gateway': '', 'whitespace-cloud-gateway': '   ',
+            'null-cloud-gateway': None, 'numeric-cloud-gateway': 123,
+        }[case]
     answers = {'aap_survey_stretches': json.dumps(model['stretches'])}
     for key, value in model['bgp'].items():
         answers['aap_survey_' + key] = str(value)
@@ -607,10 +677,24 @@ class CallbackModule(CallbackBase):
     elif case == 'inventory-missing-state':
         saved_model = {}
     inventory.write_text(yaml.safe_dump({'all': {'vars': saved_model, 'children': {
-        'cloud_infra': {'hosts': {'relay': {'ansible_connection': 'local'}}},
-        'onprem_appliances': {'hosts': {'appliance': {'ansible_connection': 'local'}}},
+        'cloud_infra': {'hosts': {'relay': {'ansible_connection': 'local', 'ansible_host': '192.0.2.10'}}},
+        'onprem_appliances': {'hosts': {'appliance': {'ansible_connection': 'local', 'infra_relay_host': 'relay'}}},
         'cloud_workload': {'hosts': {'workload': {'private_ip': '192.0.2.30'}}},
     }}}))
+    if 'relay-reference' in case or 'relay-address' in case:
+        data = yaml.safe_load(inventory.read_text())
+        appliance = data['all']['children']['onprem_appliances']['hosts']['appliance']
+        relay = data['all']['children']['cloud_infra']['hosts']['relay']
+        if case == 'missing-relay-reference':
+            del appliance['infra_relay_host']
+        elif case == 'unknown-relay-reference':
+            appliance['infra_relay_host'] = 'unknown-relay'
+        elif case == 'missing-relay-address':
+            del relay['ansible_host']
+        else:
+            relay['ansible_host'] = {'blank-relay-address': '   ', 'null-relay-address': None,
+                                    'numeric-relay-address': 123, 'hostname-relay-address': 'relay.example.test'}[case]
+        inventory.write_text(yaml.safe_dump(data))
     if case == 'inventory-host-mismatch':
         data = yaml.safe_load(inventory.read_text())
         data['all']['children']['onprem_appliances']['hosts']['appliance']['bgp'] = dict(model['bgp'], infra_asn=65400)
@@ -647,12 +731,16 @@ class CallbackModule(CallbackBase):
     result = subprocess.run(['ansible-playbook', '-i', str(inventory), str(source / 'deploy.yml'),
                              '-e', '@' + str(inputs)], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=45)
-    if case in {'valid', 'literal-template', 'reordered-stretches', 'no-mtu', 'safe-mtu'}:
+    if case in {'valid', 'literal-template', 'reordered-stretches', 'no-mtu', 'safe-mtu', 'hostname-relay-address'}:
         assert_success(result)
         assert marker.exists()
         assert json.loads(artifacts.read_text()) == model
     else:
         assert result.returncode != 0
+        if 'cloud-gateway' in case:
+            assert 'Every stretch requires a nonempty cloud_gateway' in result.stdout
+        if 'relay-reference' in case or 'relay-address' in case:
+            assert 'Set infra_relay_host to an existing cloud_infra host' in result.stdout
         assert not marker.exists()
         assert not artifacts.exists()
 
@@ -912,7 +1000,11 @@ class ActionModule(ActionBase):
             data = {'results': [] if os.environ['NATIVE_CASE'] in {'scm-no-baseline', 'scm-reviewed-baseline', 'scm-baseline-conflict'} else
                     [{'artifacts': {'cac_applied_state': state['baseline']}}]}
         elif '/jobs/' in url:
-            data = {'inventory': 5, 'project': 4, 'execution_environment': 3, 'scm_revision': 'a'*40}
+            job_vars = {} if state.get('webhook') or os.environ['NATIVE_CASE'].startswith('governed-deploy') else {'evpn_add_stretch': True}
+            if task_vars['awx_job_id'] == 11:
+                job_vars['evpn_validate_only'] = True
+            data = {'inventory': 5, 'project': 4, 'execution_environment': 3, 'scm_revision': 'a'*40,
+                    'extra_vars': json.dumps(job_vars)}
         elif url.endswith('/projects/7'):
             data = {'scm_url': 'https://git.example.invalid/team/inventory.git', 'scm_branch': 'main',
                     'scm_revision': 'b'*40, 'status': 'successful', 'allow_override': False, 'scm_update_on_launch': False}
@@ -977,8 +1069,9 @@ class CallbackModule(CallbackBase):
         product_vars['aap_add_stretch_baseline'] = [dict(old, name='wrong')] if case == 'scm-baseline-conflict' else [old]
     if case == 'webhook-stretch-only':
         product_vars['aap_inventory_operation'] = 'add-stretch'
-    models = [{'name': name, 'address': name, 'bgp': product_vars['bgp'], 'tunnel': product_vars['tunnel'],
-               'private_ip': '', 'trunk': '', 'relay': ''} for name in ['appliance', 'relay']]
+    models = [{'name': name, 'address': '192.0.2.10' if name == 'relay' else name,
+               'bgp': product_vars['bgp'], 'tunnel': product_vars['tunnel'],
+               'private_ip': '', 'trunk': '', 'relay': 'relay' if name == 'appliance' else ''} for name in ['appliance', 'relay']]
     if case == 'scm-shared-change':
         models[0] = dict(models[0], address='changed-target')
     event = {'awx_webhook_event_type': 'push', 'awx_webhook_payload': {
@@ -1007,8 +1100,8 @@ class CallbackModule(CallbackBase):
         'baseline': baseline_evidence}))
     inventory = tmp_path / 'hosts.yml'
     inventory.write_text(yaml.safe_dump({'all': {'vars': product_vars, 'children': {
-        'cloud_infra': {'hosts': {'relay': {'ansible_connection': 'local'}}},
-        'onprem_appliances': {'hosts': {'appliance': {'ansible_connection': 'local'}}},
+        'cloud_infra': {'hosts': {'relay': {'ansible_connection': 'local', 'ansible_host': '192.0.2.10'}}},
+        'onprem_appliances': {'hosts': {'appliance': {'ansible_connection': 'local', 'infra_relay_host': 'relay'}}},
         'cloud_workload': {'hosts': {} if discovery else {'workload': {'private_ip': '192.0.2.30'}}},
     }}}))
     answers = {'evpn_add_stretch': True, 'test_case': case, 'awx_job_id': 11, 'awx_workflow_job_id': 99,
@@ -1395,7 +1488,10 @@ class FilterModule:
         assert not marker.exists()
 
 
-@pytest.mark.parametrize('case', ['new', 'partial', 'repeat', 'interrupted-save', 'multiple', 'conflict', 'readonly'])
+@pytest.mark.parametrize('case', [
+    'new', 'partial', 'repeat', 'interrupted-save', 'multiple', 'conflict', 'readonly',
+    'implicit-local', 'missing-workload', 'multihoming', 'missing-remote-appliance',
+])
 def test_existing_frr_tasks_preserve_other_vnis_and_always_save_approved_additions(tmp_path, case):
     """Exercise the real task conditions with recording native CLI boundaries."""
     tasks = yaml.safe_load((ROOT / 'ansible/roles/evpn_frr/tasks/main.yml').read_text())
@@ -1417,12 +1513,16 @@ class ActionModule(ActionBase):
         output = task_vars['frr_running_fixture'] if 'show running-config' in args else '{}'
         return {'rc': 0, 'stdout': output, 'stdout_lines': output.splitlines(), 'changed': False}
 ''')
-    def block(vlan, partial=False, conflict=False, both=False):
+    def block(vlan, partial=False, conflict=False, both=False, implicit_local=False):
         vni = 10000 + vlan
         lines = [f'  vni {vni}', f'   rd 10.44.44.1:{vni}']
-        lines += [f'   route-target {"both" if both else "import"} 65001:{vni}']
+        if not implicit_local:
+            lines += [f'   route-target {"both" if both else "import"} 65001:{vni}']
         if not partial:
-            lines += [f'   route-target import 65003:{vni}']
+            if case != 'missing-workload':
+                lines += [f'   route-target import 65003:{vni}']
+            if case == 'multihoming':
+                lines += [f'   route-target import 65004:{vni}']
             if not both:
                 lines += [f'   route-target export 65001:{vni}']
             lines += ['   advertise-svi-ip']
@@ -1430,9 +1530,12 @@ class ActionModule(ActionBase):
             lines += [f'   route-target import 666:{vni}']
         return '\n'.join(lines + ['  exit-vni'])
     running = 'router bgp 65001\n bgp router-id 10.44.44.1\n neighbor 10.44.44.2 remote-as 65002\n'
-    running += block(100) + '\n'
+    running += block(100, implicit_local=case in {
+        'implicit-local', 'missing-workload', 'multihoming', 'missing-remote-appliance'}) + '\n'
     if case in {'partial', 'repeat', 'interrupted-save', 'conflict'}:
         running += block(300, partial=case == 'partial', conflict=case == 'conflict', both=case == 'repeat') + '\n'
+    if case == 'implicit-local':
+        running += block(300, implicit_local=True) + '\n'
     addition = {'vlan': 300, 'name': 'new', 'subnet': '192.0.2.0/24', 'onprem_gateway': '192.0.2.1'}
     play = tmp_path / 'test.yml'
     (tmp_path / 'tasks.yml').write_text(fixture)
@@ -1449,16 +1552,19 @@ class ActionModule(ActionBase):
                  'frr_running_fixture': running},
         'tasks': [{'ansible.builtin.include_tasks': 'tasks.yml'}]}]))
     inventory = tmp_path / 'inventory.yml'
-    inventory.write_text(yaml.safe_dump({'all': {'children': {'onprem_appliances': {
-        'hosts': {'localhost': {'bgp': {'onprem_asn': 65001}}}}}}}))
+    appliances = {'localhost': {'bgp': {'onprem_asn': 65001}}}
+    if case in {'multihoming', 'missing-remote-appliance'}:
+        appliances['other-appliance'] = {'bgp': {'onprem_asn': 65004}}
+    inventory.write_text(yaml.safe_dump({'all': {'children': {'onprem_appliances': {'hosts': appliances}}}}))
     commands = tmp_path / 'commands.json'
     env = os.environ | {'ANSIBLE_HOME': str(tmp_path / 'home'), 'ANSIBLE_LOCAL_TEMP': str(tmp_path / 'tmp'),
         'ANSIBLE_LOG_PATH': '/dev/null', 'ANSIBLE_COLLECTIONS_PATH': str(tmp_path / 'collections'),
         'FRR_COMMANDS': str(commands)}
     result = subprocess.run(['ansible-playbook', '-i', str(inventory), str(play)], env=env, cwd=tmp_path,
                             capture_output=True, text=True, timeout=25)
-    if case == 'conflict':
+    if case in {'conflict', 'missing-workload', 'missing-remote-appliance'}:
         assert result.returncode != 0
+        assert 'An existing VNI has missing or conflicting settings' in result.stdout
         assert not commands.exists()
         return
     assert_success(result)
@@ -1474,6 +1580,81 @@ class ActionModule(ActionBase):
         # Includes a retry whose live settings exist but previous save was interrupted.
         assert 'rd 10.44.44.1:10300' in argv
         assert 'route-target import 65003:10300' in argv
+
+
+@pytest.mark.parametrize('case', [
+    'inventory', 'baseline', 'extra-vars', 'baseline-extra-vars', 'multiple',
+    'health-normal', 'health-additive', 'health-validation',
+])
+def test_canonical_health_scope_excludes_pending_vnis_only_during_additive_validation(tmp_path, case):
+    """Run the canonical entrypoint; record only the real health task's selected VNIs."""
+    standalone_health = case.startswith('health-')
+    plays = load(ROOT / ('ansible/playbooks/health-check.yml' if standalone_health else 'ansible/playbooks/deploy.yml'))
+    for play in plays:
+        if standalone_health:
+            play['gather_facts'] = False
+        for task in play.get('tasks', []):
+            if 'ansible.builtin.pause' in task:
+                task['ansible.builtin.pause']['seconds'] = 0
+    (tmp_path / 'deploy.yml').write_text(yaml.safe_dump(plays))
+    (tmp_path / 'validate_inputs.yml').write_text((ROOT / 'ansible/playbooks/validate_inputs.yml').read_text())
+    roles = tmp_path / 'roles'
+    for name in ['evpn_cloud_infra', 'evpn_onprem_appliance', 'evpn_monitoring', 'evpn_health_check']:
+        tasks = roles / name / 'tasks'
+        tasks.mkdir(parents=True)
+        (tasks / 'main.yml').write_text('[]\n')
+        (tasks / 'validate.yml').write_text('[]\n')
+    health = next(task for task in load(ROOT / 'ansible/roles/evpn_health_check/tasks/main.yml')
+                  if task['name'] == 'HEALTH: Per-stretch checks')
+    check = next(task for task in health['block'] if task['name'] == 'HEALTH [onprem]: remote VTEP present per VNI')
+    # Replace the host command only; keep the production block scope, loop and host condition.
+    for field in ['ansible.builtin.shell', 'register', 'failed_when', 'changed_when']:
+        check.pop(field)
+    marker = tmp_path / 'health-scope'
+    check['ansible.builtin.lineinfile'] = {
+        'path': str(marker), 'create': True, 'mode': '0600',
+        'line': "{{ 'pre' if evpn_validate_only | default(false) | bool else 'post' }}:{{ item.vlan }}",
+    }
+    (roles / 'evpn_health_check/tasks/main.yml').write_text(yaml.safe_dump([health]))
+    meta = roles / 'evpn_health_check/meta'
+    meta.mkdir()
+    (meta / 'argument_specs.yml').write_text((ROOT / 'ansible/roles/evpn_health_check/meta/argument_specs.yml').read_text())
+    old = {'vlan': 100, 'name': 'old', 'subnet': '198.51.100.0/24',
+           'onprem_gateway': '198.51.100.1', 'cloud_gateway': '198.51.100.2'}
+    addition = dict(old, vlan=300, name='new', subnet='192.0.2.0/24',
+                    onprem_gateway='192.0.2.1', cloud_gateway='192.0.2.2')
+    additions = [addition, dict(addition, vlan=400)] if case == 'multiple' else [addition]
+    target = [old, *additions]
+    variables = {
+        'ansible_connection': 'local', 'ansible_become': False, 'evpn_add_stretch': True,
+        'evpn_requested_stretch': addition, 'stretches': target,
+        'tunnel': {'type': 'wireguard', 'cloud_ip': '10.44.44.2', 'onprem_ip': '10.44.44.1'},
+    }
+    if case in {'baseline', 'baseline-extra-vars'}:
+        variables['evpn_existing_stretches'] = [old]
+    if case == 'multiple':
+        variables['evpn_stretch_additions'] = additions
+    if standalone_health:
+        del variables['evpn_requested_stretch']
+        if case != 'health-additive':
+            del variables['evpn_add_stretch']
+        if case == 'health-validation':
+            variables['evpn_validate_only'] = True
+    extra = tmp_path / 'extra.yml'
+    extra.write_text(yaml.safe_dump({'stretches': variables.pop('stretches')} if 'extra-vars' in case else {}))
+    inventory = tmp_path / 'inventory.yml'
+    inventory.write_text(yaml.safe_dump({'all': {'vars': variables, 'children': {
+        'onprem_appliances': {'hosts': {'appliance': {}}},
+    }}}))
+    env = os.environ | {'ANSIBLE_HOME': str(tmp_path / 'home'), 'ANSIBLE_LOCAL_TEMP': str(tmp_path / 'tmp'),
+                        'ANSIBLE_REMOTE_TEMP': str(tmp_path / 'remote'), 'ANSIBLE_LOG_PATH': '/dev/null'}
+    result = subprocess.run(['ansible-playbook', '-i', str(inventory), str(tmp_path / 'deploy.yml'),
+                             '-e', '@' + str(extra)], cwd=tmp_path, env=env,
+                            capture_output=True, text=True, timeout=30)
+    assert_success(result)
+    prefix = 'pre' if case == 'health-validation' else 'post'
+    expected = [f'{prefix}:{item["vlan"]}' for item in target]
+    assert marker.read_text().splitlines() == (expected if standalone_health else ['pre:100', *expected])
 
 
 @pytest.mark.parametrize('operation,declared', [

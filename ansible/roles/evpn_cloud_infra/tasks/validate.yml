@@ -3,7 +3,7 @@
 # choices; this file only adds the rules an argument spec cannot express: domain bounds,
 # cross-field consistency and the transport values the relay consumes. The relay is often
 # configured on its own, so only the tunnel endpoints, the stretch subnets behind the WireGuard
-# tunnel and the ASNs are checked; per-stretch VLANs, names and gateways are not.
+# tunnel, ASNs and declared workload peer addresses are checked; per-stretch VLANs, names and gateways are not.
 #
 # The role runs this file before its first task that changes the host. It is also the role's
 # `validate` argument-spec entry point, which playbooks/deploy.yml calls (via tasks_from) before any
@@ -142,3 +142,13 @@
          and _evpn_cloud_infra_appliances | map('extract', hostvars, ['tunnel', 'onprem_ip']) | unique | length == 2
          and _evpn_cloud_infra_appliances | map('extract', hostvars, ['bgp', 'onprem_asn']) | map('int') | unique | length == 2)
     fail_msg: Provide one appliance or two multihoming appliances with distinct addresses and ASNs on a routed transport.
+
+- name: Validate each workload peer from inventory
+  ansible.builtin.assert:
+    that:
+      - _evpn_cloud_infra_workload_peer_ip | ansible.utils.ipv4('address') is truthy
+      - (_evpn_cloud_infra_workload_peer_ip | ansible.utils.ipv4('address')) == _evpn_cloud_infra_workload_peer_ip
+    fail_msg: Each workload peer requires a plain IPv4 private_ip without a prefix.
+  vars:
+    _evpn_cloud_infra_workload_peer_ip: "{{ hostvars[item].private_ip | default('') }}"
+  loop: "{{ groups.get('cloud_workload', []) }}"
