@@ -109,6 +109,27 @@
         fail_msg: Each stretch must be a JSON object with a numeric vlan; use 100 rather than a quoted numeric string.
       loop: "{{ stretches }}"
 
+    - name: Require cloud gateways before canonical deployment and post-health
+      ansible.builtin.assert:
+        that:
+          - item.cloud_gateway is defined
+          - item.cloud_gateway is string
+          - item.cloud_gateway | trim | length > 0
+        fail_msg: Every stretch requires a nonempty cloud_gateway for canonical post-deployment health, before any gateway changes.
+      loop: "{{ stretches }}"
+
+    # The existing WireGuard client template requires an explicit relay endpoint.
+    - name: Require the relay endpoint before Collection deployment
+      ansible.builtin.assert:
+        that:
+          - infra_relay_host is defined
+          - infra_relay_host in groups['cloud_infra']
+          - hostvars[infra_relay_host].ansible_host is defined
+          - hostvars[infra_relay_host].ansible_host is string
+          - hostvars[infra_relay_host].ansible_host | trim | length > 0
+        fail_msg: Set infra_relay_host to an existing cloud_infra host with a nonempty string ansible_host.
+      when: "'onprem_appliances' in group_names"
+
     # Survey answers stay user input. Comparing them with persistent inventory
     # prevents later scheduled health jobs from observing a different target.
     - name: Require the survey target to match saved inventory desired state

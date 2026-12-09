@@ -308,6 +308,11 @@ and teams remain environment-specific inputs. Existing/SCM inventory mode also
 needs a reference to the consumer-owned inventory. These resources are not renamed
 or created by setup. In `local_file` mode, `aap_inventory` is ignored: setup always
 creates/updates `EVPN Gateway - Inventory` in the selected organization.
+Setup resolves teams within the Gateway organization and binds their numeric IDs.
+It prefers an EE owned by the selected Controller organization, falling back to
+a global EE when no organization-owned match exists; other organizations' EEs
+are ignored. Machine and optional cloud credentials must belong to the selected
+Controller organization.
 Deployment values are supplied through the AAP launch survey; setup does not
 prefill topology answers. Reapplying setup manages the survey definitions and
 clears saved Job Template/Workflow extra variables. Keep the existing AAP
@@ -320,6 +325,13 @@ inventory synchronization or native-inventory persistence.
 Unrelated or custom-named resources remain your administration responsibility.
 
 ## Provide your inventory
+
+For local-file reimports, supply the complete inventory. Setup rejects omitted
+existing hosts and removed or moved group memberships before updating inventory;
+it does not silently retain stale execution targets. Review and explicitly remove
+obsolete memberships or hosts in AAP before retrying the import. Adding hosts or
+groups and reapplying an unchanged inventory remain supported. Preserve the
+intended complete gateway target set throughout this administrative change.
 
 | `aap_inventory_mode` | Input and behavior |
 | --- | --- |

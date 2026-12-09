@@ -150,5 +150,5 @@
       - (_evpn_cloud_infra_workload_peer_ip | ansible.utils.ipv4('address')) == _evpn_cloud_infra_workload_peer_ip
     fail_msg: Each workload peer requires a plain IPv4 private_ip without a prefix.
   vars:
-    _evpn_cloud_infra_workload_peer_ip: "{{ hostvars[item].private_ip | default('') }}"
+    _evpn_cloud_infra_workload_peer_ip: "{{ hostvars[item].private_ip | default('', true) }}"
   loop: "{{ groups.get('cloud_workload', []) }}"

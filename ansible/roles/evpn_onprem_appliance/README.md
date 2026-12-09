@@ -232,6 +232,9 @@ The relay derives the appliance neighbors from inventory and enables BFD.
 
 ## Additive deployment
 
+Additive deployment currently supports WireGuard only; IPsec and direct-connect
+are rejected during input validation, before live checks or host changes.
+
 The shared Collection Deploy playbook supports `evpn_add_stretch: true` with a
 complete `stretches` target and `evpn_requested_stretch`. An optional
 `evpn_stretch_additions` list includes independent reviewed pending additions
@@ -243,3 +246,7 @@ native AAP preflight. The existing fabric must use the shared VLAN-aware
 unrelated drift. Full deployment retains its normal reconciliation behavior.
 See [the Add-Stretch guide](../../aap/OPERATIONS.md#add-stretch-survey-and-safe-operation)
 for native inventory ownership, approval, survey inputs and retry behavior.
+
+During Add-Stretch read-only validation, per-VNI health checks exclude pending
+additions and check existing services, including when `stretches` is passed as
+extra-vars. Post-deployment health checks the complete target.

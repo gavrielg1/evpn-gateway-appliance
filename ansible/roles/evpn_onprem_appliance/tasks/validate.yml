@@ -226,6 +226,7 @@
   ansible.builtin.assert:
     that:
       - item.cloud_gateway | ansible.utils.ipv4('address') is truthy
+      - (item.cloud_gateway | ansible.utils.ipv4('address')) == item.cloud_gateway
       - item.cloud_gateway | ansible.utils.ipaddr(item.subnet) is truthy
       - item.cloud_gateway != (item.subnet | ansible.utils.ipaddr('network'))
       - item.cloud_gateway != (item.subnet | ansible.utils.ipaddr('broadcast'))

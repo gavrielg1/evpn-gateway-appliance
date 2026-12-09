@@ -9,7 +9,7 @@ cac_deploy_survey:
   description: Complete target configuration; approval is required before governed deployment.
   spec:
     - question_name: Complete stretch list (JSON)
-      question_description: Supply every desired stretch; full deploy can remove omitted owned networking resources.
+      question_description: Supply every desired stretch with cloud_gateway; full deploy can remove omitted owned networking resources.
       variable: aap_survey_stretches
       type: textarea
       required: true

@@ -52,19 +52,29 @@
   ansible.builtin.include_tasks: health_check_ipsec.yml
   when: tunnel.type == 'ipsec'
 
-- name: "HEALTH [onprem]: remote VTEP present per VNI"
-  ansible.builtin.shell: >
-    set -o pipefail;
-    podman exec frr vtysh -c "show evpn vni {{ 10000 + item.vlan }}" |
-    grep -A1 "Remote VTEPs" | grep -oP '\d+\.\d+\.\d+\.\d+'
-  register: _evpn_onprem_appliance_health_remote_vtep
-  changed_when: false
-  failed_when: _evpn_onprem_appliance_health_remote_vtep.stdout == ""
-  loop: "{{ stretches }}"
-  loop_control:
-    label: "VNI {{ 10000 + item.vlan }} ({{ item.name }})"
-  # Strict mode only (evpn_health_check_workload): the remote VTEPs need the workload side's route advertisements.
+- name: "HEALTH: Per-stretch checks"
   when: evpn_health_check_workload | default(false) | bool
+  vars:
+    # Filter the resolved input instead of overriding stretches supplied as extra-vars.
+    _evpn_onprem_appliance_health_stretches: >-
+      {{ (evpn_existing_stretches | default(stretches)
+          | rejectattr('vlan', 'in',
+              evpn_stretch_additions | default([evpn_requested_stretch]) | map(attribute='vlan') | list) | list)
+         if (evpn_add_stretch | default(false) | bool and evpn_validate_only | default(false) | bool)
+         else stretches }}
+  block:
+    - name: "HEALTH [onprem]: remote VTEP present per VNI"
+      ansible.builtin.shell: >
+        set -o pipefail;
+        podman exec frr vtysh -c "show evpn vni {{ 10000 + item.vlan }}" |
+        grep -A1 "Remote VTEPs" | grep -oP '\d+\.\d+\.\d+\.\d+'
+      register: _evpn_onprem_appliance_health_remote_vtep
+      changed_when: false
+      failed_when: _evpn_onprem_appliance_health_remote_vtep.stdout == ""
+      loop: "{{ _evpn_onprem_appliance_health_stretches }}"
+      loop_control:
+        label: "VNI {{ 10000 + item.vlan }} ({{ item.name }})"
+
 
 - name: Record the loss and RTT baseline to the workload VTEP
   ansible.builtin.include_tasks: health_check_baseline.yml

@@ -121,7 +121,53 @@
       ansible.builtin.set_fact:
         _cac_org: "{{ query('ansible.controller.controller_api', 'organizations', query_params={'name': aap_organization}) }}"
         _cac_group: "{{ query('ansible.controller.controller_api', 'instance_groups', query_params={'name': aap_instance_group}) }}"
-        _cac_ee: "{{ query('ansible.controller.controller_api', 'execution_environments', query_params={'name': aap_execution_environment}) }}"
+        _cac_ee_candidates: "{{ query('ansible.controller.controller_api', 'execution_environments', query_params={'name': aap_execution_environment}) }}"
+      no_log: true
+
+    - name: Require a unique Controller organization before resolving resource ownership
+      ansible.builtin.assert:
+        that: _cac_org | length == 1
+        fail_msg: Supply one existing Controller organization.
+
+    - name: Prefer an organization owned EE and otherwise use a shared global EE
+      ansible.builtin.set_fact:
+        _cac_ee: "{{ _owned if _owned | length > 0 else _global }}"
+      vars:
+        _owned: "{{ _cac_ee_candidates | selectattr('organization', 'defined') | selectattr('organization', 'equalto', _cac_org[0].id) | list }}"
+        _global: >-
+          {{ (_cac_ee_candidates | selectattr('organization', 'defined') | selectattr('organization', 'none') | list) +
+             (_cac_ee_candidates | rejectattr('organization', 'defined') | list) }}
+      no_log: true
+
+    - name: Resolve the Gateway organization independently of Controller IDs
+      ansible.builtin.set_fact:
+        _cac_gateway_org: >-
+          {{ query('ansible.platform.gateway_api', 'organizations', query_params={'name': aap_organization},
+             host=lookup('env', 'AAP_HOSTNAME'), oauth_token=lookup('env', 'AAP_TOKEN'), verify_ssl=true) }}
+        _cac_team_ids: {}
+      no_log: true
+
+    - name: Require one Gateway organization for team ownership
+      ansible.builtin.assert:
+        that: _cac_gateway_org | length == 1
+        fail_msg: Supply one existing Gateway organization for the RBAC teams.
+
+    - name: Resolve unique Gateway teams within the selected organization
+      ansible.builtin.assert:
+        that: _team | length == 1
+        fail_msg: Every configured team must exist uniquely in the selected Gateway organization.
+      vars: &team_lookup
+        _team: >-
+          {{ query('ansible.platform.gateway_api', 'teams', query_params={'name': item, 'organization': _cac_gateway_org[0].id},
+             host=lookup('env', 'AAP_HOSTNAME'), oauth_token=lookup('env', 'AAP_TOKEN'), verify_ssl=true) }}
+      loop: "{{ [aap_operators_team, aap_healthcheck_team, aap_approvers_team, aap_admins_team] }}"
+      no_log: true
+
+    - name: Retain Gateway team IDs for native grant and revocation operations
+      ansible.builtin.set_fact:
+        _cac_team_ids: "{{ _cac_team_ids | combine({item: _team[0].id | string}) }}"
+      vars: *team_lookup
+      loop: "{{ [aap_operators_team, aap_healthcheck_team, aap_approvers_team, aap_admins_team] }}"
       no_log: true
 
     - name: Require the existing serialized Container Group and immutable EE
@@ -330,20 +376,39 @@
              if aap_inventory_mode == 'scm' else {} }}
       no_log: true
 
+    - name: Resolve organization scoped runtime credentials and inventory ID
+      ansible.builtin.set_fact:
+        _cac_inventory_id: "{{ _cac_local_inventory.id if aap_inventory_mode == 'local_file' else _cac_inventory[0].id }}"
+        _cac_machine: >-
+          {{ query('ansible.controller.controller_api', 'credentials',
+             query_params={'name': aap_machine_credential, 'organization': _cac_org[0].id}) }}
+        _cac_cloud: >-
+          {{ query('ansible.controller.controller_api', 'credentials',
+             query_params={'name': aap_cloud_credential, 'organization': _cac_org[0].id})
+             if aap_cloud_credential | length > 0 else [] }}
+      no_log: true
+
+    - name: Require unique runtime credentials in the selected organization
+      ansible.builtin.assert:
+        that:
+          - _cac_machine | length == 1
+          - _cac_cloud | length == (1 if aap_cloud_credential | length > 0 else 0)
+        fail_msg: Supply unique machine and optional cloud credentials in the selected organization.
+
     - name: Configure the deploy survey adapter and canonical read only health playbook
       ansible.controller.job_template:
         name: "{{ item.name }}"
         organization: "{{ aap_organization }}"
         project: "{{ aap_project }}"
-        inventory: "{{ _cac_inventory_name }}"
-        execution_environment: "{{ aap_execution_environment }}"
+        inventory: "{{ _cac_inventory_id | string }}"
+        execution_environment: "{{ _cac_ee[0].id | string }}"
         instance_groups: ["{{ aap_instance_group }}"]
         prevent_instance_group_fallback: true
         playbook: "{{ item.playbook }}"
         credentials: >-
           {{ ([] if item.api_only | default(false) else
-              [aap_machine_credential] + ([aap_cloud_credential] if aap_cloud_credential | length > 0 else [])) +
-             ([cac_inventory_writer_credential] if item.inventory_writer | default(false) else []) }}
+              ([_cac_machine[0].id | string] + (_cac_cloud | map(attribute='id') | map('string') | list))) +
+             ([_cac_writer[0].id | string] if item.inventory_writer | default(false) else []) }}
         # Key persistence belongs to the Collection (PR #73), not AAP storage
         # settings. Clear obsolete backend variables when reapplying setup.
         extra_vars: "{{ _cac_runtime | combine(item.extra_vars | default({})) if item.inventory_writer | default(false) else {} }}"
@@ -388,7 +453,7 @@
       ansible.controller.workflow_job_template:
         name: "{{ item.name }}"
         organization: "{{ aap_organization }}"
-        inventory: "{{ _cac_inventory_name }}"
+        inventory: "{{ _cac_inventory_id | string }}"
         ask_variables_on_launch: false
         ask_inventory_on_launch: false
         ask_scm_branch_on_launch: false
@@ -427,8 +492,14 @@
 
     - name: Refuse unreviewed workflow nodes before linking or granting access
       ansible.builtin.assert:
-        that: _existing_nodes | map(attribute='identifier') | difference(item.nodes | map(attribute='identifier') | list) | length == 0
-        fail_msg: Review and remove unexpected nodes before reconciling this managed workflow.
+        that:
+          - _existing_nodes | map(attribute='identifier') | difference(item.nodes | map(attribute='identifier') | list) | length == 0
+          - >-
+            _existing_nodes | selectattr('identifier', 'in',
+              item.nodes | selectattr('approval_node', 'defined') | map(attribute='identifier') | list) |
+              map(attribute='summary_fields.unified_job_template.unified_job_type', default='') |
+              difference(['workflow_approval']) | length == 0
+        fail_msg: Review unexpected nodes and restore native approval nodes before reconciling this managed workflow.
       vars:
         _existing_nodes: >-
           {{ query('ansible.controller.controller_api', 'workflow_job_templates/' ~ (item.id | string) ~ '/workflow_nodes/', return_all=true) }}
@@ -480,7 +551,7 @@
 
     - name: Remove direct permissions outside each managed team's responsibility
       ansible.platform.role_team_assignment:
-        team: "{{ item.team }}"
+        team: "{{ _cac_team_ids[item.team] }}"
         role_definition: "{{ item.role_definition }}"
         assignment_objects: "{{ item.assignment_objects | selectattr('name', 'in', _cac_managed_names) | list }}"
         state: absent
@@ -490,7 +561,7 @@
 
     - name: Reconcile native execution approval and administration grants
       ansible.platform.role_team_assignment:
-        team: "{{ item.team }}"
+        team: "{{ _cac_team_ids[item.team] }}"
         role_definition: "{{ item.role_definition }}"
         assignment_objects: "{{ item.assignment_objects | selectattr('name', 'in', _cac_managed_names) | list }}"
         state: present

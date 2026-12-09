@@ -2,6 +2,20 @@
 # Validate appliance and relay inputs without changing hosts.
 # Usage: ansible-playbook playbooks/validate_inputs.yml
 
+- name: Validate the additive transport inputs
+  hosts: cloud_infra:onprem_appliances
+  connection: local
+  become: false
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Require WireGuard for Add-Stretch
+      ansible.builtin.assert:
+        that:
+          - tunnel.type | default('') == 'wireguard'
+        fail_msg: Add-Stretch currently supports WireGuard only IPsec and direct-connect are not supported in additive mode.
+      when: evpn_add_stretch | default(false) | bool
+
 - name: Validate the infra relay inputs
   hosts: cloud_infra
   any_errors_fatal: true

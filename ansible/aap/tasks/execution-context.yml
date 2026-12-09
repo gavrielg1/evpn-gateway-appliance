@@ -29,6 +29,23 @@
     _cac_job: "{{ _cac_job_response.json }}"
   no_log: true
 
+# Inventory supplies topology, while native job inputs select operation and phase.
+- name: Reject inventory overrides of the configured execution mode
+  ansible.builtin.assert:
+    that:
+      - >-
+        (hostvars[item].evpn_add_stretch | default(false) | bool) ==
+        (_cac_job_vars.evpn_add_stretch | default(false) | bool)
+      - >-
+        (hostvars[item].evpn_validate_only | default(false) | bool) ==
+        (_cac_job_vars.evpn_validate_only | default(false) | bool)
+      - not (hostvars[item].evpn_preflight_complete | default(false) | bool)
+    fail_msg: Remove execution-control flags from inventory and launch the configured workflow to select the operation and phase.
+  vars:
+    _cac_job_vars: "{{ _cac_job.extra_vars | default('{}', true) | from_yaml }}"
+  loop: "{{ ['localhost'] + groups['cloud_infra'] + groups['onprem_appliances'] }}"
+  no_log: true
+
 - name: Read the native inventory Project workflow and runtime identities
   ansible.builtin.uri:
     url: "{{ _cac_api }}/{{ item }}"

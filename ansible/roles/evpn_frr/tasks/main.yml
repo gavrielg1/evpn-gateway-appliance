@@ -81,7 +81,7 @@
           - >-
             _block | length == 0 or
             ((_imports | difference(_expected_imports) | length == 0) and
-             (item.vlan in _evpn_add_vlans or _imports | sort == _expected_imports | sort))
+             (item.vlan in _evpn_add_vlans or _required_imports | difference(_imports) | length == 0))
           - >-
             _block | length == 0 or
             ((_exports | difference([bgp.onprem_asn ~ ':' ~ _vni]) | length == 0) and
@@ -103,6 +103,7 @@
           {{ (groups['onprem_appliances'] | map('extract', hostvars, ['bgp', 'onprem_asn']) |
               map('int') | unique | map('string') | map('regex_replace', '$', ':' ~ _vni) | list)
              + [bgp.workload_asn ~ ':' ~ _vni] }}
+        _required_imports: "{{ _expected_imports | difference([bgp.onprem_asn ~ ':' ~ _vni]) }}"
         _block: >-
           {{ _evpn_frr_running.stdout | regex_findall('(?ms)^  vni ' ~ _vni ~ '\n(.*?)^  exit-vni') }}
       loop: "{{ stretches }}"

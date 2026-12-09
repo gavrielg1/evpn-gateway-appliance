@@ -32,6 +32,9 @@ fabric inventory; partial host limits are disabled.
 | Tunnel endpoints / network | `tunnel.onprem_ip`, `tunnel.cloud_ip`, `tunnel.network_cidr` | Collection validates IPv4 addresses, canonical network and membership |
 | WireGuard UDP port | `tunnel.port` | Integer 1-65535 |
 
+Every stretch requires `vlan`, `name`, `subnet`, `onprem_gateway` and
+`cloud_gateway`. The cloud gateway is required by canonical post-deployment
+health; missing, blank or non-string values are rejected before gateway changes.
 The full stretch array can contain multiple entries. For example:
 
 ```json

@@ -85,6 +85,28 @@
              query_params={'inventory': _cac_inventory[0].id}, return_all=true) }}
       when: _cac_inventory | length > 0
 
+    - name: Reject silently removing hosts during local inventory reimport
+      ansible.builtin.assert:
+        that: _existing_hosts | map(attribute='name') | difference(_cac_inventory_hosts) | length == 0
+        fail_msg: Review removed hosts in AAP before reimporting; local import never silently retains removed targets.
+      vars:
+        _existing_hosts: "{{ query('ansible.controller.controller_api', 'inventories/' ~ (_cac_inventory[0].id | string) ~ '/hosts/', return_all=true) }}"
+      when: _cac_inventory | length > 0
+
+    - name: Reject silently removing or moving existing group memberships
+      ansible.builtin.assert:
+        that:
+          - _members | map(attribute='name') | difference(_desired.get('hosts', [])) | length == 0
+          - _children | map(attribute='name') | difference(_desired.get('children', [])) | length == 0
+        fail_msg: Review removed or moved group memberships in AAP before reimporting the complete local inventory.
+      vars:
+        _desired: "{{ _cac_inventory_data.get(item.name, {}) }}"
+        _members: "{{ query('ansible.controller.controller_api', 'groups/' ~ (item.id | string) ~ '/hosts/', return_all=true) }}"
+        _children: "{{ query('ansible.controller.controller_api', 'groups/' ~ (item.id | string) ~ '/children/', return_all=true) }}"
+      loop: >-
+        {{ query('ansible.controller.controller_api', 'inventories/' ~ (_cac_inventory[0].id | string) ~ '/groups/', return_all=true)
+           if _cac_inventory | length > 0 else [] }}
+
     - name: Create or update the native inventory and its all group variables
       ansible.controller.inventory:
         name: "{{ _cac_inventory_name }}"

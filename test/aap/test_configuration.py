@@ -217,6 +217,11 @@ from pathlib import Path
 from ansible.plugins.action import ActionBase
 class ActionModule(ActionBase):
     def run(self, tmp=None, task_vars=None):
+        if os.environ['CAC_TEST_SCENARIO'] == 'multi-organization':
+            if self._task.action in ['ansible.controller.job_template', 'ansible.controller.workflow_job_template']:
+                assert str(self._task.args['inventory']).isdigit(), 'Inventory binding must use its resolved ID'
+            if self._task.action == 'ansible.controller.job_template':
+                assert all(str(value).isdigit() for value in self._task.args['credentials']), 'Credential bindings must use resolved IDs'
         if self._task.action == 'ansible.controller.workflow_job_template_node' and 'approval_node' in self._task.args:
             # The installed Controller module forwards associations to the
             # approval template too; even empty edge lists cause invalid API GETs.
@@ -237,8 +242,20 @@ from ansible.plugins.lookup import LookupBase
 class LookupModule(LookupBase):
     def run(self, terms, variables=None, **kwargs):
         resource = terms[0]
-        if resource == 'credentials': return [{'id': 32, 'credential_type': 33}]
+        if resource == 'credentials':
+            assert kwargs['query_params']['organization'] == 1
+            name = kwargs['query_params']['name']
+            return [{'id': 32 if name == 'EVPN Gateway - Inventory Writer' else 34, 'credential_type': 33}]
         if resource == 'credential_types/33/': return [{'name': 'Red Hat Ansible Automation Platform'}]
+        if resource == 'inventories/5/hosts/' and os.environ['CAC_TEST_SCENARIO'] == 'local-host-removed':
+            return [{'name': 'retired-relay'}]
+        if resource == 'inventories/5/groups/' and os.environ['CAC_TEST_SCENARIO'] in {'local-member-moved', 'local-child-removed', 'local-same-members'}:
+            return [{'id': 55, 'name': 'cloud_infra'}]
+        if resource == 'groups/55/hosts/':
+            if os.environ['CAC_TEST_SCENARIO'] == 'local-same-members': return [{'name': 'infra-router'}]
+            return [{'name': 'retired-relay'}] if os.environ['CAC_TEST_SCENARIO'] == 'local-member-moved' else []
+        if resource == 'groups/55/children/':
+            return [] if os.environ['CAC_TEST_SCENARIO'] == 'local-same-members' else [{'name': 'retired-group'}]
         if resource.endswith(('/hosts/', '/groups/')): return []
         if resource == 'organizations': return [{'id': 1}]
         if resource == 'instance_groups': return [{'id': 2, 'is_container_group': True, 'max_concurrent_jobs': 1}]
@@ -247,13 +264,17 @@ class LookupModule(LookupBase):
             if scenario == 'ee-missing': return []
             organization = None if scenario == 'ee-global' else (2 if scenario == 'ee-wrong-organization' else 1)
             digest = ('d' if scenario == 'ee-image-mismatch' else 'c') * 64
-            return [{'id': 3, 'organization': organization, 'image': 'registry.example.invalid/ee@sha256:' + digest}]
+            found = [{'id': 3, 'organization': organization, 'image': 'registry.example.invalid/ee@sha256:' + digest}]
+            if scenario == 'multi-organization':
+                found += [{'id': 99, 'organization': 2, 'image': 'registry.example.invalid/other@sha256:' + 'd'*64}]
+            return found
         if resource == 'projects':
             return [{'id': 4, 'scm_branch': os.environ['CAC_TEST_AUTOMATION_REF'],
                      'scm_revision': os.environ['CAC_TEST_AUTOMATION_REVISION'],
                      'scm_update_on_launch': os.environ['CAC_TEST_AUTO_UPDATE'] == 'automation',
                      'status': 'successful', 'allow_override': False}]
         if resource == 'inventories':
+            assert kwargs['query_params']['organization'] == 1
             scenario = os.environ['CAC_TEST_SCENARIO']
             if scenario == 'local-new': return []
             variables = {'stretches': [{'vlan': 100, 'name': 'example'}, {'vlan': 300, 'name': 'workflow-added'}]} if scenario == 'local-owned' else {}
@@ -298,7 +319,14 @@ class LookupModule(LookupBase):
         if resource.endswith('/jobs/'):
             assert kwargs['query_params']['status__in'] == 'new,pending,waiting,running'
             return [{'status': 'running'}] if os.environ['CAC_TEST_SCENARIO'] in {'busy-raw', 'busy-health', 'busy-add-job'} else []
-        if resource.endswith('/workflow_nodes/'): return []
+        if resource.endswith('/workflow_nodes/'):
+            if os.environ['CAC_TEST_SCENARIO'] == 'approval-repointed':
+                return [{'identifier': 'approval', 'summary_fields': {'unified_job_template': {'unified_job_type': 'job'}}}]
+            if os.environ['CAC_TEST_SCENARIO'] == 'approval-unbound':
+                return [{'identifier': 'approval', 'summary_fields': {}}]
+            if os.environ['CAC_TEST_SCENARIO'] == 'approval-valid':
+                return [{'identifier': 'approval', 'summary_fields': {'unified_job_template': {'unified_job_type': 'workflow_approval'}}}]
+            return []
         if resource.startswith('workflow_job_templates/'):
             identifier = int(resource.split('/')[1])
             item = next(x for x in json.loads(Path(os.environ['CAC_TEST_LOG']).read_text()) if x['id'] == identifier)
@@ -313,10 +341,12 @@ class LookupModule(LookupBase):
     'main', 'pinned', 'fixed-names', 'schedule-interval', 'schedule-disabled', 'schedule-invalid',
     'team-collision', 'team-missing', 'ee-global', 'ee-missing', 'ee-image-mismatch', 'ee-wrong-organization',
     'legacy-migration', 'busy-approval', 'busy-queue', 'busy-raw', 'busy-health', 'busy-add-workflow', 'busy-add-job',
-    'automation-moved', 'inventory-moved',
+    'automation-moved', 'inventory-moved', 'approval-repointed', 'approval-unbound', 'approval-valid', 'multi-organization',
     'automation-auto-update', 'inventory-auto-update',
     'existing', 'local-yaml', 'local-ini', 'local-ini-noextension', 'local-new', 'local-owned', 'local-malformed',
     'local-empty', 'local-missing-file', 'local-competing-source',
+    'local-host-removed', 'local-member-moved', 'local-child-removed', 'local-same-members',
+    'gateway-team-missing', 'gateway-team-duplicate',
 ])
 def test_cac_renders_native_resources_without_leaking_webhook_keys(tmp_path, scenario):
     collections = tmp_path / 'collections'
@@ -333,6 +363,21 @@ def test_cac_renders_native_resources_without_leaking_webhook_keys(tmp_path, sce
     lookup = collections / 'ansible_collections/ansible/controller/plugins/lookup'
     lookup.mkdir()
     (lookup / 'controller_api.py').write_text(CAC_LOOKUP)
+    gateway_lookup = collections / 'ansible_collections/ansible/platform/plugins/lookup'
+    gateway_lookup.mkdir()
+    (gateway_lookup / 'gateway_api.py').write_text('''
+import os
+from ansible.plugins.lookup import LookupBase
+class LookupModule(LookupBase):
+    def run(self, terms, variables=None, **kwargs):
+        if terms[0] == 'organizations': return [{'id': 101}]
+        assert terms[0] == 'teams'
+        assert kwargs['query_params']['organization'] == 101
+        if os.environ['CAC_TEST_SCENARIO'] == 'gateway-team-missing': return []
+        if os.environ['CAC_TEST_SCENARIO'] == 'gateway-team-duplicate': return [{'id': 10}, {'id': 99}]
+        names = ['test_operators_team', 'test_healthcheck_team', 'test_approvers_team', 'test_admins_team']
+        return [{'id': 10 + names.index(kwargs['query_params']['name'])}]
+''')
     config = load(CAC / 'vars/user_inputs.yml')
     for name in ['organization', 'project', 'inventory', 'inventory_source', 'execution_environment',
                  'instance_group', 'machine_credential', 'operators_team', 'healthcheck_team', 'approvers_team', 'admins_team']:
@@ -425,7 +470,12 @@ appliance-a ansible_host=192.0.2.20
     assert 'SYNTHETIC-KEY-MUST-NOT-APPEAR' not in result.stdout + result.stderr
     assert 'synthetic-test-token' not in result.stdout + result.stderr
     calls = json.loads(log.read_text()) if log.exists() else []
-    successful = {'main', 'pinned', 'ee-global', 'fixed-names', 'schedule-interval', 'schedule-disabled', 'legacy-migration', 'existing', 'local-yaml', 'local-ini', 'local-ini-noextension', 'local-new', 'local-owned'}
+    successful = {'main', 'pinned', 'ee-global', 'fixed-names', 'schedule-interval', 'schedule-disabled', 'legacy-migration', 'existing', 'local-yaml', 'local-ini', 'local-ini-noextension', 'local-new', 'local-owned', 'multi-organization', 'approval-valid', 'local-same-members'}
+    if scenario in {'approval-repointed', 'approval-unbound'}:
+        assert result.returncode != 0
+        assert 'restore native approval nodes' in result.stdout
+        assert not any(call['module'] == 'ansible.controller.workflow_job_template_node' for call in calls)
+        return
     if scenario not in successful:
         assert result.returncode != 0
         assert not any(call['module'].startswith('ansible.controller.') for call in calls)
@@ -438,6 +488,8 @@ appliance-a ansible_host=192.0.2.20
             assert 'BYOI requires a unique organization' in result.stdout
         elif scenario in {'team-collision', 'team-missing'}:
             assert not calls
+        elif scenario in {'gateway-team-missing', 'gateway-team-duplicate'}:
+            assert 'Resolve unique Gateway teams' in result.stdout and 'censored' in result.stdout
         elif not scenario.startswith('local-'):
             expected = ('Synchronize the BYOI automation Project' if scenario.startswith('automation-')
                         else 'Synchronize the BYOI inventory')
@@ -502,7 +554,7 @@ appliance-a ansible_host=192.0.2.20
     assert health['extra_vars'] == {}
     assert deploy['extra_vars']['cac_governed'] is True
     for job in jobs:
-        assert job['execution_environment'] == config['aap_execution_environment']
+        assert job['execution_environment'] == '3'
         assert job['prevent_instance_group_fallback'] and job['job_slice_count'] == 1
         assert not job['allow_simultaneous'] and not job['ask_variables_on_launch']
         assert not job['ask_execution_environment_on_launch'] and not job['webhook_service']
@@ -514,11 +566,11 @@ appliance-a ansible_host=192.0.2.20
             assert job['extra_vars']['evpn_add_stretch'] is True
             assert job['extra_vars']['cac_approval_timeout'] == config['aap_approval_timeout']
             assert job['extra_vars'].get('evpn_validate_only', False) is job['name'].endswith('Preflight')
-            assert 'EVPN Gateway - Inventory Writer' in job['credentials']
+            assert '32' in job['credentials']
         if job['name'] != 'EVPN Gateway - Health-Check':
-            assert 'EVPN Gateway - Inventory Writer' in job['credentials']
+            assert '32' in job['credentials']
         else:
-            assert 'EVPN Gateway - Inventory Writer' not in job['credentials']
+            assert '32' not in job['credentials']
     assert not any(call['module'] == 'ansible.controller.execution_environment' for call in calls)
     workflows = [x['args'] for x in calls if x['module'] == 'ansible.controller.workflow_job_template' and x['args']['state'] == 'present']
     assert {wf['name'] for wf in workflows} == expected_workflows
@@ -538,14 +590,18 @@ appliance-a ansible_host=192.0.2.20
         assert schedule['rrule'] == expected_rule
     assignments = [x['args'] for x in platform_calls if x['module'] == 'ansible.platform.role_team_assignment']
     assert {target['name'] for grant in assignments for target in grant['assignment_objects']} == expected_jobs | expected_workflows
-    permissions = {state: {(a['team'], a['role_definition'], obj['name']) for a in assignments if a['state'] == state
+    team_names = {str(10 + index): config['aap_' + name + '_team']
+                  for index, name in enumerate(['operators', 'healthcheck', 'approvers', 'admins'])}
+    assert all(a['team'] in team_names for a in assignments)
+    permissions = {state: {(team_names[a['team']], a['role_definition'], obj['name']) for a in assignments if a['state'] == state
                           for obj in a['assignment_objects']} for state in ['present', 'absent']}
     assert not permissions['present'] & permissions['absent']
     assert {x[1:] for x in permissions['present'] if x[0] == config['aap_healthcheck_team']} == {
         (config['aap_role_definitions']['job_execute'], 'EVPN Gateway - Health-Check')}
     assert {x[1:] for x in permissions['present'] if x[0] == config['aap_operators_team']} == {
         (config['aap_role_definitions']['workflow_execute'], name) for name in expected_workflows}
-    assert all(job['inventory'] == ('EVPN Gateway - Inventory' if scenario.startswith('local-') else config['aap_inventory']) for job in jobs)
+    inventory_id = next(call['id'] for call in calls if call['module'] == 'ansible.controller.inventory') if scenario.startswith('local-') else 5
+    assert all(job['inventory'] == str(inventory_id) for job in jobs)
     nodes = [x['args'] for x in calls if x['module'] == 'ansible.controller.workflow_job_template_node' and x['args']['state'] == 'present']
     assert len(nodes) == (12 if native else 16)
     creations = [node for node in nodes if 'approval_node' in node or 'unified_job_template' in node]
@@ -560,7 +616,7 @@ appliance-a ansible_host=192.0.2.20
 @pytest.mark.parametrize('case', [
     'valid', 'literal-template', 'invalid-json', 'object', 'empty', 'string-vlan', 'unsupported-transport',
     'missing-all', 'missing-asn', 'blank-asn', 'blank-stretches', 'null-address',
-    'inventory-mismatch', 'inventory-missing-state', 'inventory-host-mismatch', 'reordered-stretches',
+    'inventory-mismatch', 'inventory-tunnel-mismatch', 'inventory-missing-state', 'inventory-host-mismatch', 'reordered-stretches',
     'no-mtu', 'safe-mtu', 'missing-workload', 'missing-peer-ip', 'blank-peer-ip', 'invalid-peer-ip-type',
     'missing-cloud-gateway', 'blank-cloud-gateway', 'whitespace-cloud-gateway',
     'null-cloud-gateway', 'numeric-cloud-gateway', 'missing-second-cloud-gateway',
@@ -674,6 +730,8 @@ class CallbackModule(CallbackBase):
         saved_model['stretches'].reverse()
     if case == 'inventory-mismatch':
         saved_model['bgp']['infra_asn'] = 65400
+    elif case == 'inventory-tunnel-mismatch':
+        saved_model['tunnel']['port'] = int(model['tunnel']['port']) + 1
     elif case == 'inventory-missing-state':
         saved_model = {}
     inventory.write_text(yaml.safe_dump({'all': {'vars': saved_model, 'children': {
@@ -879,7 +937,7 @@ class ActionModule(ActionBase):
     'scm-no-baseline', 'scm-reviewed-baseline', 'scm-baseline-conflict', 'scm-pending', 'scm-combined-stale', 'scm-shared-change', 'scm-advanced', 'scm-sync', 'scm-sync-failure',
     'webhook', 'webhook-gitlab', 'webhook-wrong-repo', 'webhook-wrong-ref', 'webhook-stale',
     'webhook-delete', 'webhook-event', 'webhook-stretch-only', 'webhook-advanced',
-    'governed-deploy', 'governed-deploy-stale', 'governed-deploy-expired',
+    'governed-deploy', 'governed-deploy-stale', 'governed-deploy-expired', 'governed-deploy-tunnel-mismatch',
     'governed-deploy-peer-change', 'governed-deploy-peer-added', 'governed-deploy-peer-removal',
     'governed-deploy-peer-context', 'scm-peer-change',
     'governed-deploy-discovery', 'governed-deploy-discovery-added', 'governed-deploy-discovery-removed',
@@ -1131,7 +1189,7 @@ class CallbackModule(CallbackBase):
 
     def run(values):
         inputs.write_text(json.dumps(values))
-        result = subprocess.run(['ansible-playbook', '-i', str(inventory), str(source / 'playbooks/deploy.yml'),
+        result = subprocess.run(['ansible-playbook', '-v', '-i', str(inventory), str(source / 'playbooks/deploy.yml'),
                                  '-e', '@' + str(inputs)], env=env, cwd=tmp_path,
                                 capture_output=True, text=True, timeout=35)
         assert 'SYNTHETIC-INVENTORY-SECRET' not in result.stdout + result.stderr
@@ -1149,11 +1207,13 @@ class CallbackModule(CallbackBase):
             return
         assert_success(sync)
         assert any('/inventory_sources/6/update' in url for url in json.loads(state.read_text())['sync_calls'])
+    if case == 'governed-deploy-tunnel-mismatch':
+        answers['aap_survey_wireguard_port'] = int(answers['aap_survey_wireguard_port']) + 1
     preflight = run(answers)
     rejected = {'conflict', 'scm-unreviewed', 'scm-removal', 'scm-edit', 'scm-no-baseline', 'scm-baseline-conflict', 'scm-shared-change',
                 'webhook-wrong-repo', 'webhook-wrong-ref', 'webhook-stale', 'webhook-delete', 'webhook-event',
                 'webhook-stretch-only', 'governed-deploy-discovery-empty', 'governed-deploy-discovery-api-failure',
-                'scm-discovery-baseline-change'}
+                'scm-discovery-baseline-change', 'governed-deploy-tunnel-mismatch'}
     if case in rejected:
         assert preflight.returncode != 0
         assert not artifacts.exists() and not mutation.exists()
@@ -1241,7 +1301,8 @@ class CallbackModule(CallbackBase):
         assert mutation.exists()
 
 
-def test_additive_templates_preserve_existing_resources_and_keep_full_deploy_behavior():
+@pytest.mark.parametrize('operation_mode', [None, False, 'false', True, 'true'])
+def test_additive_templates_preserve_existing_resources_and_keep_full_deploy_behavior(operation_mode, tmp_path, monkeypatch):
     from jinja2 import Environment, StrictUndefined
     environment = Environment(undefined=StrictUndefined, keep_trailing_newline=True)
     # nmstate uses only the existing ipaddr prefix filter here; address/schema
@@ -1250,12 +1311,16 @@ def test_additive_templates_preserve_existing_resources_and_keep_full_deploy_beh
     environment.filters['combine'] = lambda original, update: original | update
     environment.filters['to_json'] = json.dumps
     environment.filters['extract'] = lambda name, hosts, path: hosts[name][path[0]][path[1]]
+    monkeypatch.setenv('ANSIBLE_LOCAL_TEMP', str(tmp_path / 'ansible-tmp'))
+    from ansible.plugins.filter.core import to_bool
+    environment.filters['bool'] = to_bool
     old = {'vlan': 100, 'name': 'old', 'subnet': '198.51.100.0/24', 'onprem_gateway': '198.51.100.1'}
     addition = {'vlan': 300, 'name': 'new', 'subnet': '192.0.2.0/24', 'onprem_gateway': '192.0.2.1'}
     values = {'inventory_hostname': 'appliance', 'stretches': [old, addition], 'evpn_requested_stretch': addition, 'trunk_interface': 'eth1',
-              'tunnel': {'onprem_ip': '10.44.44.1', 'cloud_ip': '10.44.44.2'},
+              'tunnel': {'type': 'wireguard', 'onprem_ip': '10.44.44.1', 'cloud_ip': '10.44.44.2'},
               'bgp': {'onprem_asn': 65001, 'infra_asn': 65002, 'workload_asn': 65003},
               '_evpn_onprem_appliance_multihoming': False, '_evpn_onprem_appliance_trunk_port': 'eth1',
+              '_evpn_onprem_appliance_trunk_profile': 'ega-trunk-eth1',
               'groups': {'onprem_appliances': ['appliance']}, 'hostvars': {'appliance': {'bgp': {'onprem_asn': 65001}}},
               '_evpn_onprem_appliance_trunk_tags': [{'id': 100}, {'id': 777}],
               '_evpn_onprem_appliance_bridge_ports': [
@@ -1296,7 +1361,7 @@ def test_additive_templates_preserve_existing_resources_and_keep_full_deploy_beh
         '_evpn_onprem_appliance_multihoming': True, '_evpn_onprem_appliance_trunk_port': 'trunk-bond1',
         '_evpn_onprem_appliance_bond_profile': 'ega-bond-trunk1', '_evpn_onprem_appliance_es_sys_mac': '02:65:67:61:00:01',
     }, evpn_add_stretch=False))['interfaces']
-    assert next(item for item in multihoming if item['type'] == 'bond')['link-aggregation']['port'] == ['eth1']
+    assert next(item for item in multihoming if item.get('type') == 'bond')['link-aggregation']['port'] == ['eth1']
     assert next(item for item in multihoming if item['name'] == 'trunk.100')['mac-address'] == '02:00:5e:00:00:01'
     teardown = yaml.safe_load(nmstate.render(values | {
         'stretches': [], '_evpn_onprem_appliance_absent': ['vxlan10100', 'trunk.100'],
@@ -1307,12 +1372,56 @@ def test_additive_templates_preserve_existing_resources_and_keep_full_deploy_beh
     dispatcher = environment.from_string((directory / 'nm-dispatch-trunk-vlans.j2').read_text())
     assert 'bridge vlan del' not in dispatcher.render(values, evpn_add_stretch=True)
     assert 'bridge vlan del' in dispatcher.render(values, evpn_add_stretch=False)
+    mode_values = {} if operation_mode is None else {'evpn_add_stretch': operation_mode}
+    if operation_mode in (True, 'true'):
+        assert yaml.safe_load(nmstate.render(values | mode_values))['interfaces'] == additive
+        assert 'bridge vlan del' not in dispatcher.render(values | mode_values)
+    else:
+        # Full Deploy has not collected any additive-only observations.
+        full_values = {key: value for key, value in values.items() if key not in {
+            '_evpn_onprem_appliance_trunk_tags', '_evpn_onprem_appliance_bridge_ports', 'evpn_requested_stretch'}}
+        assert yaml.safe_load(nmstate.render(full_values | mode_values))['interfaces'] == full
+        assert 'bridge vlan del' in dispatcher.render(full_values | mode_values)
     frr = environment.from_string((directory / 'frr-onprem-appliance.conf.j2').read_text())
     fragment = frr.render(values, _evpn_frr_additions=[addition])
     assert 'vni 10300' in fragment and 'vni 10100' not in fragment
     assert 'no bgp' not in fragment and 'no ipv6' not in fragment
     full_frr = frr.render(values)
     assert 'vni 10100' in full_frr and 'vni 10300' in full_frr
+
+
+@pytest.mark.parametrize(('cloud_gateway', 'valid'), [
+    ('192.0.2.2', True), ('192.0.2.2/24', False), ('192.0.2.1/24', False),
+    ('192.0.2.0/24', False), ('192.0.2.255/24', False),
+    ('192.0.2.0', False), ('192.0.2.255', False), ('192.0.2.1', False),
+    ('203.0.113.2', False), ('not-an-address', False),
+])
+def test_additive_cloud_gateway_requires_a_plain_distinct_usable_address(cloud_gateway, valid):
+    from ipaddress import ip_interface, ip_network
+    from jinja2 import Environment, StrictUndefined
+
+    task = next(task for task in load(ROOT / 'ansible/roles/evpn_onprem_appliance/tasks/validate.yml')
+                if task['name'] == 'Require usable distinct requested gateway addresses in the new subnet')
+
+    def ipaddr(value, query):
+        try:
+            interface = ip_interface(value)
+            if query == 'address':
+                return str(interface.ip) if interface.version == 4 else False
+            if query == 'network':
+                return str(interface.network.network_address)
+            if query == 'broadcast':
+                return str(interface.network.broadcast_address)
+            return value if interface.ip in ip_network(query) else False
+        except ValueError:
+            return False
+
+    environment = Environment(undefined=StrictUndefined)
+    environment.filters['ansible.utils.ipaddr'] = ipaddr
+    environment.filters['ansible.utils.ipv4'] = ipaddr
+    environment.tests['truthy'] = bool
+    item = {'subnet': '192.0.2.0/24', 'onprem_gateway': '192.0.2.1', 'cloud_gateway': cloud_gateway}
+    assert all(environment.compile_expression(expression)(item=item) for expression in task['ansible.builtin.assert']['that']) is valid
 
 
 @pytest.mark.parametrize('case', [
@@ -1375,12 +1484,53 @@ def test_additive_trunk_guard_rejects_existing_drift_before_mutation(tmp_path, c
         assert not marker.exists()
 
 
+@pytest.mark.parametrize('read_only', [True, False])
+def test_additive_role_skips_full_deploy_cleanup_and_service_helpers(tmp_path, read_only):
+    role = tmp_path / 'roles/appliance/tasks'
+    role.mkdir(parents=True)
+    tasks = load(ROOT / 'ansible/roles/evpn_onprem_appliance/tasks/main.yml')
+
+    def forbid_mutation(items):
+        for task in items:
+            for action in list(task):
+                if action.startswith('ansible.') and action not in {
+                    'ansible.builtin.include_tasks', 'ansible.builtin.include_role', 'ansible.builtin.meta',
+                }:
+                    del task[action]
+                    task['ansible.builtin.fail'] = {'msg': 'Unexpected full-deploy mutation in additive mode'}
+            forbid_mutation(task.get('block', []))
+
+    forbid_mutation(tasks)
+    (role / 'main.yml').write_text(yaml.safe_dump(tasks))
+    for name in ['validate.yml', 'nm_networking.yml']:
+        (role / name).write_text('- ansible.builtin.assert:\n    that: evpn_add_stretch | bool\n')
+    frr = tmp_path / 'roles/evpn_frr/tasks'
+    frr.mkdir(parents=True)
+    (frr / 'main.yml').write_text('- ansible.builtin.assert:\n    that: evpn_add_stretch | bool\n')
+    play = tmp_path / 'play.yml'
+    play.write_text(yaml.safe_dump([{
+        'hosts': 'localhost', 'connection': 'local', 'gather_facts': False,
+        'vars': {'evpn_add_stretch': True, 'evpn_validate_only': read_only, 'tunnel': {'type': 'wireguard'},
+                 '_evpn_onprem_appliance_multihoming': False},
+        'roles': ['appliance'],
+    }]))
+    env = os.environ | {'ANSIBLE_HOME': str(tmp_path / 'home'), 'ANSIBLE_LOCAL_TEMP': str(tmp_path / 'tmp'),
+                        'ANSIBLE_REMOTE_TEMP': str(tmp_path / 'remote'), 'ANSIBLE_LOG_PATH': '/dev/null'}
+    result = subprocess.run(['ansible-playbook', '-i', 'localhost,', str(play)], cwd=tmp_path,
+                            env=env, capture_output=True, text=True, timeout=25)
+    assert_success(result)
+
+
 @pytest.mark.parametrize('case', [
     'new', 'partial', 'repeat', 'missing-port', 'wrong-port-vlan', 'foreign-port',
     'wrong-address', 'wrong-owner', 'wrong-vni', 'subnet-collision', 'legacy-bridge',
+    'route-exact', 'route-broader', 'route-narrower', 'route-host', 'route-blackhole',
+    'route-default', 'route-unrelated', 'route-retry', 'route-retry-static',
+    'route-many-unrelated', 'route-multiple-safe', 'route-multiple-conflict',
+    'wg-infra', 'wg-workload', 'wg-pods', 'wg-containing', 'wg-custom', 'wg-invalid', 'wg-empty',
 ])
 def test_additive_networking_checks_shared_bridge_and_vlan_svi_before_writes(tmp_path, case):
-    """Run the real networking preflight; only nmstatectl and ipaddr are local fixtures."""
+    """Run the real networking preflight with synthetic state and route observations."""
     import shlex
     import shutil
 
@@ -1402,9 +1552,28 @@ def test_additive_networking_checks_shared_bridge_and_vlan_svi_before_writes(tmp
     (plugins / 'modules').mkdir()
     (plugins / 'modules/command.py').write_text('# synthetic nmstate boundary\n')
     (plugins / 'action/command.py').write_text('''
+import json, os
+from ipaddress import ip_network
+from pathlib import Path
 from ansible.plugins.action import ActionBase
 class ActionModule(ActionBase):
     def run(self, tmp=None, task_vars=None):
+        argv = self._task.args.get('argv', [])
+        if argv[:7] == ['ip', '-j', '-4', 'route', 'show', 'table', 'main']:
+            assert len(argv) == 9 and argv[7] in ['root', 'match'], 'Full routing-table dumps are forbidden'
+            requested = ip_network(argv[8])
+            selected = []
+            for route in json.loads(task_vars['live_routes']):
+                prefix = ip_network('0.0.0.0/0' if route['dst'] == 'default' else route['dst'])
+                if (prefix.subnet_of(requested) if argv[7] == 'root' else requested.subnet_of(prefix)):
+                    selected.append(route)
+            log = Path(os.environ['ROUTE_QUERY_LOG'])
+            calls = json.loads(log.read_text()) if log.exists() else []
+            log.write_text(json.dumps(calls + [{'selector': argv[7], 'subnet': argv[8], 'returned': len(selected)}]))
+            return {'rc': 0, 'stdout': json.dumps(selected), 'changed': False}
+        if self._task.args.get('argv') == ['wg', 'show', 'wg0', 'allowed-ips']:
+            return {'rc': 0, 'stdout': task_vars['live_allowed_ips'],
+                    'stdout_lines': task_vars['live_allowed_ips'].splitlines(), 'changed': False}
         assert self._task.args.get('argv') == ['nmstatectl', 'show'], 'Unexpected mutating command'
         return {'rc': 0, 'stdout': task_vars['live_network'], 'changed': False}
 ''')
@@ -1413,6 +1582,10 @@ class ActionModule(ActionBase):
     (filters / 'ipaddr.py').write_text('''
 from ipaddress import ip_interface, ip_network
 def ipaddr(value, query):
+    if isinstance(value, list): return [item for item in value if ipaddr(item, query)]
+    if query == 'ipv4':
+        try: return value if ip_interface(value).version == 4 else False
+        except ValueError: return False
     if query == 'prefix': return ip_interface(value).network.prefixlen
     if query == 'network': return str(ip_network(value, strict=False).network_address)
     return value if ip_interface(value).ip in ip_network(query, strict=False) else False
@@ -1421,10 +1594,15 @@ class FilterModule:
 ''')
     old = {'name': 'old', 'vlan': 100, 'subnet': '198.51.100.0/24', 'onprem_gateway': '198.51.100.1'}
     addition = {'name': 'new', 'vlan': 300, 'subnet': '192.0.2.0/24', 'onprem_gateway': '192.0.2.1'}
+    additions = [addition]
+    if case.startswith('route-multiple'):
+        additions.append({'name': 'second', 'vlan': 400, 'subnet': '203.0.113.0/24', 'onprem_gateway': '203.0.113.1'})
     ports = [{'name': 'vxlan10100', 'vlan': {'mode': 'access', 'tag': 100}},
              {'name': 'eth1', 'vlan': {'mode': 'trunk', 'trunk-tags': [{'id': 100}]}}]
-    live = [{'name': 'trunk-br', 'type': 'linux-bridge', 'profile-name': 'ega-bridge-trunk', 'bridge': {'port': ports}}]
-    for stretch in [old] + ([addition] if case in {'partial', 'repeat', 'wrong-address', 'wrong-owner', 'wrong-vni'} else []):
+    live = [{'name': 'trunk-br', 'type': 'linux-bridge', 'profile-name': 'ega-bridge-trunk', 'bridge': {'port': ports}},
+            {'name': 'eth1', 'type': 'ethernet', 'profile-name': 'ega-trunk-eth1'}]
+    for stretch in [old] + ([addition] if case in {'partial', 'repeat', 'wrong-address', 'wrong-owner', 'wrong-vni',
+                                                               'route-retry', 'route-retry-static'} else []):
         vlan = stretch['vlan']
         live.append({'name': f'trunk.{vlan}', 'type': 'vlan', 'profile-name': f'ega-vlan-{vlan}',
                      'vlan': {'base-iface': 'trunk-br', 'id': vlan},
@@ -1452,24 +1630,59 @@ class FilterModule:
         live.append({'name': 'customer-interface', 'type': 'ethernet', 'ipv4': {'address': [{'ip': '192.0.2.50', 'prefix-length': 24}]}})
     elif case == 'legacy-bridge':
         live.append({'name': 'br-vni10100', 'type': 'linux-bridge', 'profile-name': 'ega-bridge-vni10100'})
+    routes = []
+    allowed_ips = 'fixture-key 10.44.44.2/32 10.100.0.0/16 10.200.0.0/16 10.128.0.0/16'
+    if case.startswith('wg-'):
+        allowed_ips = 'fixture-key ' + {
+            'wg-infra': '192.0.0.0/16', 'wg-workload': '192.0.2.0/24',
+            'wg-pods': '192.0.2.0/25', 'wg-containing': '192.0.2.50/32',
+            'wg-custom': '192.0.2.0/23', 'wg-invalid': 'not-a-prefix', 'wg-empty': '(none)',
+        }[case]
+    if case.startswith('route-'):
+        routes = [{
+            'dst': {'route-broader': '192.0.0.0/16', 'route-narrower': '192.0.2.0/25',
+                    'route-host': '192.0.2.50', 'route-default': 'default',
+                    'route-unrelated': '203.0.113.0/24'}.get(case, addition['subnet']),
+            'dev': 'management0', 'gateway': '198.51.100.254',
+        }]
+        if case == 'route-blackhole':
+            routes = [{'dst': addition['subnet'], 'type': 'blackhole'}]
+        elif case in {'route-retry', 'route-retry-static'}:
+            routes = [{'dst': addition['subnet'], 'dev': 'trunk.300', 'scope': 'link',
+                       'protocol': 'kernel' if case == 'route-retry' else 'static'}]
+        elif case == 'route-many-unrelated':
+            routes = [{'dst': f'172.16.{index // 256}.{index % 256}/32', 'dev': 'management0'} for index in range(8192)]
+        elif case.startswith('route-multiple'):
+            routes = ([{'dst': additions[1]['subnet'], 'dev': 'management0'}]
+                      if case == 'route-multiple-conflict' else [])
     play = tmp_path / 'test.yml'
     marker = tmp_path / 'after-preflight'
     play.write_text(yaml.safe_dump([{
         'hosts': 'localhost', 'connection': 'local', 'gather_facts': False,
         'vars': {'evpn_add_stretch': True, 'evpn_validate_only': True, 'evpn_existing_stretches': [old],
-                 'evpn_requested_stretch': addition, 'stretches': [old, addition],
+                 'evpn_requested_stretch': addition, 'evpn_stretch_additions': additions, 'stretches': [old] + additions,
                  'trunk_interface': 'eth1', '_evpn_onprem_appliance_trunk_port': 'eth1',
+                 '_evpn_onprem_appliance_trunk_profile': 'ega-trunk-eth1', '_evpn_onprem_appliance_trunk_profile_pattern': 'ega-trunk-',
                  '_evpn_onprem_appliance_multihoming': False, 'tunnel': {'onprem_ip': '10.44.44.1'},
-                 'live_network': yaml.safe_dump({'interfaces': live})},
+                 'live_network': yaml.safe_dump({'interfaces': live}), 'live_routes': json.dumps(routes),
+                 'live_allowed_ips': allowed_ips},
         'roles': ['appliance'],
         'tasks': [{'ansible.builtin.copy': {'dest': str(marker), 'content': 'passed', 'mode': '0600'}}],
     }]))
+    route_queries = tmp_path / 'route-queries.json'
     env = os.environ | {'ANSIBLE_HOME': str(tmp_path / 'home'), 'ANSIBLE_LOCAL_TEMP': str(tmp_path / 'tmp'),
                         'ANSIBLE_REMOTE_TEMP': str(tmp_path / 'remote'), 'ANSIBLE_LOG_PATH': '/dev/null',
-                        'ANSIBLE_COLLECTIONS_PATH': str(tmp_path / 'collections')}
+                        'ANSIBLE_COLLECTIONS_PATH': str(tmp_path / 'collections'), 'ROUTE_QUERY_LOG': str(route_queries)}
     result = subprocess.run(['ansible-playbook', '-i', 'localhost,', str(play)], cwd=tmp_path,
                             env=env, capture_output=True, text=True, timeout=25)
-    if case in {'new', 'partial', 'repeat'}:
+    if case.startswith('route-'):
+        calls = json.loads(route_queries.read_text())
+        assert [(call['subnet'], call['selector']) for call in calls] == [
+            (item['subnet'], selector) for item in additions for selector in ['root', 'match']]
+        if case == 'route-many-unrelated':
+            assert all(call['returned'] == 0 for call in calls)
+    if case in {'new', 'partial', 'repeat', 'route-default', 'route-unrelated', 'route-retry',
+                'route-many-unrelated', 'route-multiple-safe'}:
         assert_success(result)
         assert marker.exists()
     else:
@@ -1484,7 +1697,15 @@ class FilterModule:
             'subnet-collision': 'overlaps another live host interface',
             'legacy-bridge': 'cannot prune or repair unrelated resources',
         }
-        assert expected[case] in result.stdout
+        if case.startswith('wg-'):
+            # WireGuard observations and assertion arguments are deliberately censored.
+            assert 'censored' in result.stdout
+            expected_task = ('Require the existing appliance single peer and valid IPv4 prefixes'
+                             if case in {'wg-invalid', 'wg-empty'} else
+                             'Reject stretches overlapping the appliance live WireGuard prefixes')
+            assert expected_task in result.stdout
+        else:
+            assert expected.get(case, 'overlaps an existing appliance route') in result.stdout
         assert not marker.exists()
 
 
@@ -1545,7 +1766,7 @@ class ActionModule(ActionBase):
                  'evpn_stretch_additions': [addition, dict(addition, vlan=400)] if case == 'multiple' else [addition],
                  'stretches': [dict(addition, vlan=100), addition] + ([dict(addition, vlan=400)] if case == 'multiple' else []),
                  'bgp': {'onprem_asn': 65001, 'infra_asn': 65002, 'workload_asn': 65003},
-                 'tunnel': {'onprem_ip': '10.44.44.1', 'cloud_ip': '10.44.44.2'},
+                 'tunnel': {'type': 'wireguard', 'onprem_ip': '10.44.44.1', 'cloud_ip': '10.44.44.2'},
                  'evpn_frr_config_template': 'frr-onprem-appliance.conf.j2',
                  'ansible_parent_role_paths': [str(ROOT / 'ansible/roles/evpn_onprem_appliance')],
                  '_evpn_onprem_appliance_state': {'stdout': yaml.safe_dump({'interfaces': [{'profile-name': 'ega-vlan-300'}]})},
@@ -1721,7 +1942,7 @@ class ActionModule(ActionBase):
         'ansible_connection': 'local', 'ansible_become': False,
         'frr_kubernetes_namespace': 'fixture-frr', 'frr_kubernetes_label': 'app=fixture-frr',
         'bgp': {'onprem_asn': 65001, 'infra_asn': 65002, 'workload_asn': 65003},
-        'private_ip': '198.51.100.10', 'tunnel': {'onprem_ip': '192.0.2.1'},
+        'private_ip': '198.51.100.10', 'tunnel': {'type': 'wireguard', 'onprem_ip': '192.0.2.1'},
         '_evpn_cloud_infra_onprem_peers': [{'ip': '192.0.2.1', 'asn': 65001, 'name': 'appliance', 'bfd': False}],
     }, 'children': {
         'cloud_infra': {'hosts': {'relay': {}}},
@@ -1743,19 +1964,28 @@ class ActionModule(ActionBase):
         assert 'changed=0' in result.stdout
 
 
-@pytest.mark.parametrize('case', ['same', 'added', 'removed', 'address'])
-def test_collection_add_stretch_preserves_deployed_workload_neighbors(tmp_path, case):
-    """Real additive tasks reject peer topology changes before any write command."""
+@pytest.mark.parametrize('case', [
+    'same', 'added', 'removed', 'address', 'saved-match', 'saved-comments',
+    'saved-mismatch', 'saved-multiple-peers', 'saved-duplicate-key', 'saved-key-outside-peer',
+    'saved-missing-allowed-ips', 'saved-duplicate-allowed-ips', 'saved-indented-allowed-ips',
+    'saved-allowed-ips-outside-peer',
+])
+def test_collection_add_stretch_preserves_live_and_saved_peers_before_writes(tmp_path, case):
+    """Real additive guards reject topology/config drift before any of the three writers."""
     plugins = tmp_path / 'collections/ansible_collections/test/native/plugins'
     (plugins / 'action').mkdir(parents=True)
     (plugins / 'modules').mkdir()
     (plugins / 'modules/command.py').write_text('# host-command boundary\n')
     (plugins / 'action/command.py').write_text("""
-import os
+import base64, json, os
+from pathlib import Path
 from ansible.plugins.action import ActionBase
 class ActionModule(ActionBase):
     def run(self, tmp=None, task_vars=None):
         args = self._task.args
+        if 'src' in args:
+            assert args['src'] == '/etc/wireguard/wg0.conf'
+            return {'changed': False, 'content': base64.b64encode(Path(os.environ['WG_SAVED_CONFIG']).read_bytes()).decode()}
         if args.get('argv', [])[-1:] == ['show running-config']:
             peers = ['192.0.2.30']
             case = os.environ['PEER_TOPOLOGY_CASE']
@@ -1768,7 +1998,15 @@ class ActionModule(ActionBase):
         elif args.get('argv') == ['ip', '-j', '-4', 'route', 'show', 'table', 'main']:
             output = '[]'
         else:
-            return {'failed': True, 'msg': 'Unexpected mutation at read-only boundary'}
+            argv = args.get('argv', [])
+            if argv[:2] == ['wg', 'set']: operation = 'live-allowed-ips'
+            elif argv[:3] == ['ip', 'route', 'add']: operation = 'route'
+            elif args.get('path') == '/etc/wireguard/wg0.conf': operation = 'saved-config'
+            else: return {'failed': True, 'msg': 'Unexpected command or writer'}
+            path = Path(os.environ['WG_WRITES'])
+            writes = json.loads(path.read_text()) if path.exists() else []
+            path.write_text(json.dumps(writes + [operation]))
+            output = ''
         return {'changed': False, 'rc': 0, 'stdout': output, 'stdout_lines': output.splitlines()}
 """)
     tasks = tmp_path / 'routing.yml'
@@ -1781,16 +2019,42 @@ class ActionModule(ActionBase):
             if 'ansible.builtin.command' in task:
                 command = task.pop('ansible.builtin.command')
                 task['test.native.command'] = {'argv': shlex.split(command)} if isinstance(command, str) else command
+            for module in ['ansible.builtin.slurp', 'ansible.builtin.lineinfile']:
+                if module in task:
+                    task['test.native.command'] = task.pop(module)
             for key in ['block', 'rescue', 'always']:
                 record_commands(task.get(key, []))
 
     record_commands(recorded)
     tasks.write_text(yaml.safe_dump(recorded))
+    saved = '[Interface]\nPrivateKey = SYNTHETIC-PRIVATE-KEY\n[Peer]\nPublicKey = fixture-key\nAllowedIPs = 192.0.2.1/32, 198.51.100.0/24\n'
+    if case == 'saved-mismatch':
+        saved = saved.replace('fixture-key', 'other-key')
+    elif case == 'saved-multiple-peers':
+        saved += '[Peer]\nPublicKey = other-key\nAllowedIPs = 203.0.113.0/24\n'
+    elif case == 'saved-duplicate-key':
+        saved += 'PublicKey = other-key\n'
+    elif case == 'saved-key-outside-peer':
+        saved = saved.replace('PublicKey = fixture-key\n', '').replace('[Interface]\n', '[Interface]\nPublicKey = fixture-key\n')
+    elif case == 'saved-comments':
+        saved = '# [Peer]\n# PublicKey = ignored\n' + saved.replace('[Peer]', '[Peer] # saved peer').replace('fixture-key', 'fixture-key # comment')
+    elif case == 'saved-missing-allowed-ips':
+        saved = saved[:saved.index('AllowedIPs')]
+    elif case == 'saved-duplicate-allowed-ips':
+        saved += ' AllowedIPs = 203.0.113.0/24\n'
+    elif case == 'saved-indented-allowed-ips':
+        saved = saved.replace('AllowedIPs', ' AllowedIPs')
+    elif case == 'saved-allowed-ips-outside-peer':
+        saved = saved.replace('[Peer]\n', 'AllowedIPs = 192.0.2.1/32\n[Peer]\n')
+        saved = saved[:saved.rindex('AllowedIPs')]
+    config = tmp_path / 'wg0.conf'
+    config.write_text(saved)
+    writes = tmp_path / 'writes.json'
     addition = {'subnet': '203.0.113.0/24'}
     play = tmp_path / 'preflight.yml'
     play.write_text(yaml.safe_dump([{
         'hosts': 'relay', 'connection': 'local', 'gather_facts': False,
-        'vars': {'evpn_validate_only': True, 'bgp': {'workload_asn': 65003},
+        'vars': {'evpn_validate_only': not case.startswith('saved-'), 'bgp': {'workload_asn': 65003},
                  'tunnel': {'onprem_ip': '192.0.2.1'},
                  'stretches': [{'subnet': '198.51.100.0/24'}, addition], 'evpn_requested_stretch': addition},
         'tasks': [{'ansible.builtin.include_tasks': str(tasks)}],
@@ -1802,12 +2066,20 @@ class ActionModule(ActionBase):
     }}}))
     env = os.environ | {'ANSIBLE_HOME': str(tmp_path / 'home'), 'ANSIBLE_LOCAL_TEMP': str(tmp_path / 'tmp'),
                         'ANSIBLE_LOG_PATH': '/dev/null', 'ANSIBLE_COLLECTIONS_PATH': str(tmp_path / 'collections'),
-                        'PEER_TOPOLOGY_CASE': case}
+                        'PEER_TOPOLOGY_CASE': case, 'WG_SAVED_CONFIG': str(config), 'WG_WRITES': str(writes)}
     result = subprocess.run(['ansible-playbook', '-i', str(inventory), str(play)], env=env,
                             cwd=tmp_path, capture_output=True, text=True, timeout=30)
-    if case == 'same':
+    assert 'SYNTHETIC-PRIVATE-KEY' not in result.stdout + result.stderr
+    operations = json.loads(writes.read_text()) if writes.exists() else []
+    if case in {'same', 'saved-match', 'saved-comments', 'saved-indented-allowed-ips'}:
         assert_success(result)
-        assert 'changed=0' in result.stdout
+        assert operations == ([] if case == 'same' else ['live-allowed-ips', 'route', 'saved-config'])
+        if case == 'same':
+            assert 'changed=0' in result.stdout
     else:
         assert result.returncode != 0
-        assert 'Add-Stretch cannot change relay workload neighbors' in result.stdout
+        assert not operations
+        if case.startswith('saved-'):
+            assert 'Require the saved WireGuard peer to match the live peer' in result.stdout
+        else:
+            assert 'Add-Stretch cannot change relay workload neighbors' in result.stdout

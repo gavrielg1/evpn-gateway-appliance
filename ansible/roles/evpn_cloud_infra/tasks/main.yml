@@ -58,7 +58,7 @@
 # interface/service state and all other WireGuard configuration.
 - name: Extend the existing WireGuard peer without restarting its interface
   ansible.builtin.include_tasks: add_stretch_wireguard.yml
-  when: evpn_add_stretch | default(false) | bool
+  when: tunnel.type == 'wireguard' and evpn_add_stretch | default(false) | bool
 
 # A host switched from WireGuard would otherwise keep wg0 and its routes, which shadow the new transport.
 - name: Stop and disable WireGuard for other transports

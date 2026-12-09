@@ -197,6 +197,62 @@
       loop: "{{ (_interfaces | subelements('ipv4.address', skip_missing=true)) | product(_additions) | list }}"
       when: item.0.0.name != 'trunk.' ~ item.1.vlan | string
 
+    - name: Read actual appliance WireGuard prefix ownership
+      ansible.builtin.command: wg show wg0 allowed-ips
+      register: _evpn_onprem_appliance_wg_prefixes
+      changed_when: false
+      no_log: true
+
+    - name: Require the existing appliance single peer and valid IPv4 prefixes
+      ansible.builtin.assert:
+        that:
+          - _evpn_onprem_appliance_wg_prefixes.stdout_lines | length == 1
+          - _prefixes | length > 0
+          - _prefixes | ansible.utils.ipaddr('ipv4') | length == _prefixes | length
+        fail_msg: Add-Stretch requires an existing appliance WireGuard peer with valid IPv4 AllowedIPs.
+      vars:
+        _prefixes: "{{ (_evpn_onprem_appliance_wg_prefixes.stdout | replace(',', ' ')).split()[1:] }}"
+      no_log: true
+
+    - name: Reject stretches overlapping the appliance live WireGuard prefixes
+      ansible.builtin.assert:
+        that:
+          - not (item.0.subnet | ansible.utils.ipaddr('network') | ansible.utils.ipaddr(item.1))
+          - not (item.1 | ansible.utils.ipaddr('network') | ansible.utils.ipaddr(item.0.subnet))
+        fail_msg: The requested stretch overlaps a live appliance WireGuard prefix.
+      loop: "{{ _additions | product((_evpn_onprem_appliance_wg_prefixes.stdout | replace(',', ' ')).split()[1:]) | list }}"
+      no_log: true
+
+    # Query both contained and covering prefixes.
+    - name: Inspect appliance routes overlapping each requested stretch
+      ansible.builtin.command:
+        argv: [ip, '-j', '-4', route, show, table, main, "{{ item.1 }}", "{{ item.0.subnet }}"]
+      loop: "{{ _additions | product(['root', 'match']) | list }}"
+      loop_control:
+        label: "{{ item.0.subnet }} ({{ item.1 }})"
+      register: _evpn_onprem_appliance_routes
+      changed_when: false
+
+    # Defaults provide general reachability; an already validated requested SVI
+    # may have its connected route after an interrupted attempt. Other overlaps
+    # are conflicts: root/match have already filtered by overlap.
+    - name: Reject requested subnet collisions with existing appliance routes
+      ansible.builtin.assert:
+        that:
+          - _routes | map(attribute='dst') | difference([_requested.subnet]) | length == 0
+          - _routes | map(attribute='dev', default='') | difference(['trunk.' ~ _requested.vlan | string]) | length == 0
+          - _routes | map(attribute='protocol', default='') | difference(['kernel']) | length == 0
+          - _routes | map(attribute='scope', default='') | difference(['link']) | length == 0
+          - _routes | map(attribute='type', default='unicast') | difference(['unicast']) | length == 0
+          - _routes | selectattr('gateway', 'defined') | list | length == 0
+        fail_msg: The requested stretch overlaps an existing appliance route.
+      vars:
+        _routes: "{{ item.stdout | from_json | rejectattr('dst', 'in', ['default', '0.0.0.0/0']) | list }}"
+        _requested: "{{ item.item.0 }}"
+      loop: "{{ _evpn_onprem_appliance_routes.results }}"
+      loop_control:
+        label: "{{ item.item.0.subnet }} ({{ item.item.1 }})"
+
 - name: Apply the existing networking tasks only during approved execution
   when: not (evpn_validate_only | default(false) | bool)
   block:

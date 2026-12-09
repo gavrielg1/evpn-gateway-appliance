@@ -114,17 +114,28 @@
         - not (evpn_preflight_complete | default(false) | bool)
         - "'onprem_appliances' in group_names"
 
-    # stretches is the Collection's existing input; pre-health excludes the pending VNI.
-    - name: Check existing service health without requiring the new VNI yet # noqa: var-naming[no-role-prefix]
+    # Owning roles provide health checks; appliance per-VNI checks exclude pending additions.
+    - name: Check existing relay service health before adding a stretch
       ansible.builtin.include_role:
-        name: evpn_health_check
+        name: evpn_cloud_infra
+        tasks_from: health_check
       vars:
-        stretches: >-
-          {{ evpn_existing_stretches | rejectattr('vlan', 'in',
-             evpn_stretch_additions | default([evpn_requested_stretch]) | map(attribute='vlan') | list) | list }}
+        evpn_health_check_workload: true
       when:
         - evpn_add_stretch | default(false) | bool
         - not (evpn_preflight_complete | default(false) | bool)
+        - "'cloud_infra' in group_names"
+
+    - name: Check existing service health without requiring the new VNI yet
+      ansible.builtin.include_role:
+        name: evpn_onprem_appliance
+        tasks_from: health_check
+      vars:
+        evpn_health_check_workload: true
+      when:
+        - evpn_add_stretch | default(false) | bool
+        - not (evpn_preflight_complete | default(false) | bool)
+        - "'onprem_appliances' in group_names"
 
 - name: Deploy cloud infra (EVPN relay + WireGuard)
   hosts: cloud_infra
