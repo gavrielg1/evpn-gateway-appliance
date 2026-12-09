@@ -24,6 +24,30 @@
       stretches:
         - subnet: 10.42.1.0/24
     _invalid_cases:
+      - description: a malformed workload peer address
+        expect: Each workload peer requires a plain IPv4 private_ip without a prefix
+        workload_private_ip: not-an-address
+        vars: {}
+      - description: a workload peer address carrying a prefix
+        expect: Each workload peer requires a plain IPv4 private_ip without a prefix
+        workload_private_ip: 192.0.2.30/24
+        vars: {}
+      - description: an IPv6 workload peer address
+        expect: Each workload peer requires a plain IPv4 private_ip without a prefix
+        workload_private_ip: "2001:db8::30"
+        vars: {}
+      - description: an empty workload peer address
+        expect: Each workload peer requires a plain IPv4 private_ip without a prefix
+        workload_private_ip: ''
+        vars: {}
+      - description: a null workload peer address
+        expect: Each workload peer requires a plain IPv4 private_ip without a prefix
+        workload_private_ip: null
+        vars: {}
+      - description: a numeric workload peer address
+        expect: Each workload peer requires a plain IPv4 private_ip without a prefix
+        workload_private_ip: 42
+        vars: {}
       - description: a malformed relay router ID
         expect: private_ip must be a plain IPv4 address without a prefix
         vars:
@@ -156,6 +180,13 @@
         stretches: [{}]
         bgp: "{{ _valid.bgp }}"
         tunnel: {type: ipsec, onprem_ip: 10.44.44.1}
+
+    - name: Declare a valid workload peer for the remaining positive cases
+      ansible.builtin.add_host:
+        name: workload-inputs
+        groups: cloud_workload
+        private_ip: 192.0.2.30
+      changed_when: false
 
     - name: Accept ASN and WireGuard port boundaries
       ansible.builtin.include_role:
