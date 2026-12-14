@@ -24,7 +24,7 @@ def load(path):
 @pytest.mark.parametrize('path', [
     CAC / 'requirements.yml', CAC / 'vars/user_inputs.yml', CAC / 'tasks/inventory-local.yml',
     CAC / 'tasks/scm.yml', CAC / 'tasks/execution-context.yml', CAC / 'tasks/workload-peers.yml', CAC / 'playbooks/sync-inventory.yml',
-    CAC / 'vars/lifecycle.yml', CAC / 'configure.yml', CAC / 'playbooks/deploy.yml',
+    CAC / 'vars/lifecycle.yml', CAC / 'configure.yml', CAC / 'cleanup.yml', CAC / 'playbooks/deploy.yml',
     CAC / 'playbooks/health-check.yml', CAC / 'playbooks/validate-targets.yml',
     ROOT / 'ansible/meta/execution-environment.yml', ROOT / 'ansible/galaxy.yml',
     ROLE / 'meta/argument_specs.yml',
@@ -33,8 +33,84 @@ def test_yaml_parses(path):
     assert isinstance(load(path), (dict, list))
 
 
+@pytest.mark.parametrize('scenario', ['populated', 'empty', 'busy-job', 'busy-workflow', 'missing-org', 'preview'])
+def test_cleanup_is_scoped_ordered_and_blocks_active_work(tmp_path, scenario):
+    modules = tmp_path / 'collections/ansible_collections/ansible/controller/plugins'
+    for module in ['schedule', 'workflow_job_template', 'job_template']:
+        for kind in ['action', 'modules']:
+            directory = modules / kind
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / (module + '.py')).write_text(CAC_ACTION if kind == 'action' else '# recording boundary\n')
+    lookup = modules / 'lookup'
+    lookup.mkdir()
+    (lookup / 'controller_api.py').write_text('''
+import json, os
+from ansible.plugins.lookup import LookupBase
+class LookupModule(LookupBase):
+    def run(self, terms, variables=None, **kwargs):
+        resource = terms[0]
+        case = os.environ['CLEANUP_CASE']
+        if resource == 'organizations':
+            return [] if case == 'missing-org' else [{'id': 1}]
+        if resource in ['workflow_job_templates', 'job_templates']:
+            params = kwargs['query_params']
+            assert params['organization'] == 1
+            rows = json.loads(os.environ['CLEANUP_TEMPLATES'])
+            return [] if case == 'empty' else [row for row in rows if row['type'] + 's' == resource and
+                row['organization'] == params['organization'] and row['name'] in params['name__in'].split(',')]
+        if resource.endswith(('/workflow_jobs/', '/jobs/')):
+            assert kwargs['query_params']['status__in'] == 'new,pending,waiting,running'
+            busy = (case == 'busy-workflow' and resource.startswith('workflow_job_templates/')) or (
+                    case == 'busy-job' and resource.startswith('job_templates/'))
+            return [{'id': 900}] if busy else []
+        if resource == 'schedules':
+            owner = kwargs['query_params']['unified_job_template']
+            return [{'id': owner + 100, 'extra_data': {'private': 'SYNTHETIC-CLEANUP-SECRET'}}]
+        raise RuntimeError('Unexpected cleanup API boundary')
+''')
+    definitions = load(CAC / 'vars/lifecycle.yml')
+    targets = [{'id': index + 10, 'name': row['name'], 'type': kind, 'organization': 1,
+                'webhook_key': 'SYNTHETIC-CLEANUP-SECRET'}
+               for index, (kind, row) in enumerate(
+                   [('workflow_job_template', row) for row in definitions['aap_evpn_workflows']] +
+                   [('job_template', row) for row in definitions['aap_evpn_job_templates']])]
+    unrelated = [{'id': 999, 'name': targets[0]['name'], 'type': 'workflow_job_template', 'organization': 2},
+                 {'id': 998, 'name': 'Unrelated', 'type': 'job_template', 'organization': 1}]
+    log = tmp_path / 'calls.json'
+    env = os.environ | {'ANSIBLE_COLLECTIONS_PATH': str(tmp_path / 'collections'),
+        'ANSIBLE_HOME': str(tmp_path / 'home'), 'ANSIBLE_LOCAL_TEMP': str(tmp_path / 'local'),
+        'ANSIBLE_REMOTE_TEMP': str(tmp_path / 'remote'), 'ANSIBLE_NOCOLOR': '1', 'ANSIBLE_LOG_PATH': '/dev/null',
+        'AAP_HOSTNAME': 'https://gateway.example.invalid', 'CONTROLLER_HOST': 'https://gateway.example.invalid',
+        'AAP_TOKEN': 'synthetic-test-token', 'CONTROLLER_OAUTH_TOKEN': 'synthetic-test-token',
+        'AAP_VALIDATE_CERTS': 'true', 'CONTROLLER_VERIFY_SSL': 'true', 'CAC_TEST_SCENARIO': 'cleanup',
+        'CAC_TEST_LOG': str(log), 'CLEANUP_CASE': scenario, 'CLEANUP_TEMPLATES': json.dumps(targets + unrelated)}
+    command = ['ansible-playbook', '-i', 'localhost,', str(CAC / 'cleanup.yml'), '-e', 'aap_evpn_organization=test']
+    if scenario == 'preview':
+        command.append('--check')
+    result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+    assert 'SYNTHETIC-CLEANUP-SECRET' not in result.stdout + result.stderr
+    assert 'synthetic-test-token' not in result.stdout + result.stderr
+    calls = json.loads(log.read_text()) if log.exists() else []
+    if scenario in ['busy-job', 'busy-workflow', 'missing-org']:
+        assert result.returncode != 0
+        assert not calls
+        return
+    assert_success(result)
+    if scenario == 'empty':
+        assert not calls
+        return
+    # Native modules own actual deletion/check-mode behavior; test the real task
+    # flow's scope and ordering without an AAP server or destructive requests.
+    assert [row['module'] for row in calls] == ['ansible.controller.schedule'] * len(targets) + [
+        'ansible.controller.workflow_job_template'] * 2 + ['ansible.controller.job_template'] * 6
+    assert all(row['args']['state'] == 'absent' for row in calls)
+    assert {row['args']['name'] for row in calls[:len(targets)]} == {str(row['id'] + 100) for row in targets}
+    assert {row['args']['name'] for row in calls[len(targets):]} == {str(row['id']) for row in targets}
+    assert all(row['args']['organization'] == '1' for row in calls[len(targets):])
+
+
 def test_three_operations_reuse_the_two_existing_canonical_playbooks():
-    jobs = load(CAC / 'vars/lifecycle.yml')['cac_job_templates']
+    jobs = load(CAC / 'vars/lifecycle.yml')['aap_evpn_job_templates']
     assert {job['operation'] for job in jobs} == {'deploy', 'add-stretch', 'health-check'}
     assert {job['playbook'] for job in jobs} == {
         'ansible/aap/playbooks/deploy.yml', 'ansible/aap/playbooks/health-check.yml',
@@ -50,24 +126,24 @@ def test_three_operations_reuse_the_two_existing_canonical_playbooks():
 def test_created_resource_names_are_not_consumer_inputs():
     inputs = load(CAC / 'vars/user_inputs.yml')
     assert not any(name in inputs for name in [
-        'aap_deploy_template_name', 'aap_health_template_name', 'aap_day1_workflow_name',
-        'aap_day2_workflow_name', 'aap_health_schedule_name', 'aap_deploy_survey_name',
-        'aap_day1_approval_name', 'aap_day2_approval_name',
+        'aap_evpn_deploy_template_name', 'aap_evpn_health_template_name', 'aap_evpn_day1_workflow_name',
+        'aap_evpn_day2_workflow_name', 'aap_evpn_health_schedule_name', 'aap_evpn_deploy_survey_name',
+        'aap_evpn_day1_approval_name', 'aap_evpn_day2_approval_name',
     ])
-    assert 'aap_deploy_defaults' not in inputs
-    survey = load(CAC / 'vars/lifecycle.yml')['cac_deploy_survey']
+    assert 'aap_evpn_deploy_defaults' not in inputs
+    survey = load(CAC / 'vars/lifecycle.yml')['aap_evpn_deploy_survey']
     assert all(q['required'] and 'default' not in q for q in survey['spec'])
-    assert 'aap_survey_mtu_mode' not in {q['variable'] for q in survey['spec']}
-    assert {item['name'] for item in load(CAC / 'vars/lifecycle.yml')['cac_job_templates']} == {
+    assert 'aap_evpn_survey_mtu_mode' not in {q['variable'] for q in survey['spec']}
+    assert {item['name'] for item in load(CAC / 'vars/lifecycle.yml')['aap_evpn_job_templates']} == {
         'EVPN Gateway - Deploy', 'EVPN Gateway - Deploy Preflight', 'EVPN Gateway - Inventory Sync',
         'EVPN Gateway - Add-Stretch', 'EVPN Gateway - Add-Stretch Preflight', 'EVPN Gateway - Health-Check'}
 
 
 def test_workflow_graphs_are_success_only_and_approval_gated():
     data = load(CAC / 'vars/lifecycle.yml')
-    jobs = {job['name'] for job in data['cac_job_templates']}
-    assert len(data['cac_workflows']) == 2
-    for workflow, operation in zip(data['cac_workflows'], ['deploy', 'add-stretch']):
+    jobs = {job['name'] for job in data['aap_evpn_job_templates']}
+    assert len(data['aap_evpn_workflows']) == 2
+    for workflow, operation in zip(data['aap_evpn_workflows'], ['deploy', 'add-stretch']):
         nodes = {node['identifier']: node for node in workflow['nodes']}
         assert set(nodes) == {'sync', 'approval', operation, 'preflight'}
         assert {name: node.get('success_nodes', []) for name, node in nodes.items()} == {
@@ -85,10 +161,10 @@ def test_workflow_graphs_are_success_only_and_approval_gated():
 
 def test_rbac_uses_native_controller_content_types():
     data = load(CAC / 'vars/lifecycle.yml')
-    for grant in data['cac_rbac'] + data['cac_rbac_absent']:
+    for grant in data['aap_evpn_rbac'] + data['aap_evpn_rbac_absent']:
         for target in grant['assignment_objects']:
             assert target['type'] in {'awx.jobtemplate', 'awx.workflowjobtemplate'}
-            assert target['organization'] == '{{ aap_organization }}'
+            assert target['organization'] == '{{ aap_evpn_organization }}'
 
 
 @pytest.mark.parametrize('operation,preflight,flag,owner', [
@@ -128,7 +204,7 @@ def test_native_job_mode_rejects_inventory_control_flags(tmp_path, operation, pr
     play = tmp_path / 'guard.yml'
     play.write_text(yaml.safe_dump([{
         'hosts': 'localhost', 'connection': 'local', 'gather_facts': False,
-        'vars': {'_cac_job': {'extra_vars': json.dumps(job_vars)}},
+        'vars': {'_aap_evpn_job': {'extra_vars': json.dumps(job_vars)}},
         'tasks': [guard, {'ansible.builtin.copy': {
             'dest': str(marker), 'content': 'guard passed', 'mode': '0600'}}],
     }]))
@@ -196,10 +272,11 @@ def test_built_and_installed_collection_contains_the_aap_administration_layer(tm
     collection = tmp_path / 'collections/ansible_collections/network/evpn_gateway'
     for relative in required:
         assert (collection / relative).read_bytes() == (ROOT / 'ansible' / relative).read_bytes()
-    entrypoint = collection / 'aap/configure.yml'
-    for play in load(entrypoint):
-        for variables in play.get('vars_files', []):
-            assert (entrypoint.parent / variables).is_file()
+    for name in ['configure.yml', 'cleanup.yml']:
+        entrypoint = collection / 'aap' / name
+        for play in load(entrypoint):
+            for variables in play.get('vars_files', []):
+                assert (entrypoint.parent / variables).is_file()
     for adapter in (collection / 'aap/playbooks').glob('*.yml'):
         for play in load(adapter):
             imported = play.get('ansible.builtin.import_playbook')
@@ -245,6 +322,14 @@ class LookupModule(LookupBase):
         if resource == 'credentials':
             assert kwargs['query_params']['organization'] == 1
             name = kwargs['query_params']['name']
+            if name == 'test_webhook_credential':
+                scenario = os.environ['CAC_TEST_SCENARIO']
+                if scenario == 'webhook-disabled': raise RuntimeError('Disabled webhook credentials must not be resolved')
+                if scenario == 'webhook-missing': return []
+                rows = [{'id': 35, 'organization': 1}, {'id': 36, 'organization': 2}]
+                if scenario == 'webhook-foreign': rows = rows[1:]
+                if scenario == 'webhook-duplicate': rows.append({'id': 37, 'organization': 1})
+                return [row for row in rows if row['organization'] == kwargs['query_params']['organization']]
             return [{'id': 32 if name == 'EVPN Gateway - Inventory Writer' else 34, 'credential_type': 33}]
         if resource == 'credential_types/33/': return [{'name': 'Red Hat Ansible Automation Platform'}]
         if resource == 'inventories/5/hosts/' and os.environ['CAC_TEST_SCENARIO'] == 'local-host-removed':
@@ -347,6 +432,8 @@ class LookupModule(LookupBase):
     'local-empty', 'local-missing-file', 'local-competing-source',
     'local-host-removed', 'local-member-moved', 'local-child-removed', 'local-same-members',
     'gateway-team-missing', 'gateway-team-duplicate',
+    'gateway-team-ids', 'gateway-team-mixed', 'gateway-team-alias', 'gateway-team-foreign-id', 'gateway-team-unknown-id',
+    'numeric-resource-names', 'webhook-credential', 'webhook-missing', 'webhook-foreign', 'webhook-duplicate', 'webhook-disabled',
 ])
 def test_cac_renders_native_resources_without_leaking_webhook_keys(tmp_path, scenario):
     collections = tmp_path / 'collections'
@@ -376,35 +463,58 @@ class LookupModule(LookupBase):
         if os.environ['CAC_TEST_SCENARIO'] == 'gateway-team-missing': return []
         if os.environ['CAC_TEST_SCENARIO'] == 'gateway-team-duplicate': return [{'id': 10}, {'id': 99}]
         names = ['test_operators_team', 'test_healthcheck_team', 'test_approvers_team', 'test_admins_team']
-        return [{'id': 10 + names.index(kwargs['query_params']['name'])}]
+        teams = [{'id': 10 + i, 'name': name, 'organization': 101} for i, name in enumerate(names)]
+        teams += [{'id': 90, 'name': names[0], 'organization': 202},
+                  {'id': 91, 'name': '10', 'organization': 101}]
+        params = kwargs['query_params']
+        return [team for team in teams if team['organization'] == params['organization'] and
+                (str(team['id']) == str(params['id']) if 'id' in params else team['name'] == params['name'])]
 ''')
     config = load(CAC / 'vars/user_inputs.yml')
     for name in ['organization', 'project', 'inventory', 'inventory_source', 'execution_environment',
                  'instance_group', 'machine_credential', 'operators_team', 'healthcheck_team', 'approvers_team', 'admins_team']:
-        config['aap_' + name] = 'test_' + name
-    config.update(aap_project_revision='a'*40, aap_inventory_revision='b'*40,
-                  aap_execution_environment_image='registry.example.invalid/ee@sha256:' + 'c'*64,
-                  aap_webhook_service='github',
-                  aap_inventory_mode='scm')
+        config['aap_evpn_' + name] = 'test_' + name
+    config.update(aap_evpn_project_revision='a'*40, aap_evpn_inventory_revision='b'*40,
+                  aap_evpn_execution_environment_image='registry.example.invalid/ee@sha256:' + 'c'*64,
+                  aap_evpn_webhook_service='github',
+                  aap_evpn_inventory_mode='scm')
+    if scenario == 'numeric-resource-names':
+        config.update(aap_evpn_project='42', aap_evpn_instance_group='43')
+    if scenario.startswith('webhook-') or scenario == 'multi-organization':
+        config['aap_evpn_webhook_credential'] = 'test_webhook_credential'
+        if scenario == 'webhook-disabled':
+            config['aap_evpn_webhook_service'] = ''
     if scenario == 'team-collision':
-        config['aap_healthcheck_team'] = config['aap_operators_team']
+        config['aap_evpn_healthcheck_team'] = config['aap_evpn_operators_team']
     elif scenario == 'team-missing':
-        config['aap_healthcheck_team'] = ''
+        config['aap_evpn_healthcheck_team'] = ''
+    elif scenario == 'gateway-team-ids':
+        for index, name in enumerate(['operators', 'healthcheck', 'approvers', 'admins']):
+            config['aap_evpn_' + name + '_team'] = str(10 + index)
+    elif scenario == 'gateway-team-mixed':
+        config['aap_evpn_healthcheck_team'] = '11'
+        config['aap_evpn_admins_team'] = '13'
+    elif scenario == 'gateway-team-alias':
+        config['aap_evpn_healthcheck_team'] = '10'
+    elif scenario == 'gateway-team-foreign-id':
+        config['aap_evpn_operators_team'] = '90'
+    elif scenario == 'gateway-team-unknown-id':
+        config['aap_evpn_operators_team'] = '999'
     if scenario == 'fixed-names':
         # Obsolete inputs cannot prefill the UI or create hidden fallback values.
-        config['aap_deploy_defaults'] = {'obsolete': 'must not become a launch value'}
+        config['aap_evpn_deploy_defaults'] = {'obsolete': 'must not become a launch value'}
         for name in ['deploy_template', 'health_template', 'day1_workflow', 'day2_workflow',
                      'health_schedule', 'deploy_survey', 'day1_approval', 'day2_approval']:
-            config['aap_' + name + '_name'] = 'Custom ' + name
-        config['aap_healthcheck_rrule'] = 'DTSTART:20300101T000000Z RRULE:FREQ=HOURLY;INTERVAL=1'
+            config['aap_evpn_' + name + '_name'] = 'Custom ' + name
+        config['aap_evpn_healthcheck_rrule'] = 'DTSTART:20300101T000000Z RRULE:FREQ=HOURLY;INTERVAL=1'
     if scenario == 'schedule-interval':
-        config['aap_healthcheck_interval_minutes'] = 15
+        config['aap_evpn_healthcheck_interval_minutes'] = 15
     elif scenario == 'schedule-disabled':
-        config['aap_healthcheck_rrule'] = ''
+        config['aap_evpn_healthcheck_rrule'] = ''
     elif scenario == 'schedule-invalid':
-        config['aap_healthcheck_interval_minutes'] = 0
+        config['aap_evpn_healthcheck_interval_minutes'] = 0
     if scenario == 'existing':
-        config.update(aap_inventory_mode='existing', aap_inventory_source='', aap_inventory_revision='')
+        config.update(aap_evpn_inventory_mode='existing', aap_evpn_inventory_source='', aap_evpn_inventory_revision='')
     if scenario.startswith('local-'):
         inventory_dir = tmp_path / 'private-inventory'
         inventory_dir.mkdir()
@@ -445,8 +555,8 @@ appliance-a ansible_host=192.0.2.20
             inventory_file.write_text('all: {}\n')
         if scenario == 'local-missing-file':
             inventory_file.unlink()
-        config.update(aap_inventory_mode='local_file', aap_inventory_file=str(inventory_file),
-                      aap_inventory_source='', aap_inventory_revision='')
+        config.update(aap_evpn_inventory_mode='local_file', aap_evpn_inventory_file=str(inventory_file),
+                      aap_evpn_inventory_source='', aap_evpn_inventory_revision='')
     source = tmp_path / 'config.json'
     source.write_text(json.dumps(config))
     log = tmp_path / 'calls.json'
@@ -471,6 +581,8 @@ appliance-a ansible_host=192.0.2.20
     assert 'synthetic-test-token' not in result.stdout + result.stderr
     calls = json.loads(log.read_text()) if log.exists() else []
     successful = {'main', 'pinned', 'ee-global', 'fixed-names', 'schedule-interval', 'schedule-disabled', 'legacy-migration', 'existing', 'local-yaml', 'local-ini', 'local-ini-noextension', 'local-new', 'local-owned', 'multi-organization', 'approval-valid', 'local-same-members'}
+    successful.update({'gateway-team-ids', 'gateway-team-mixed'})
+    successful.update({'numeric-resource-names', 'webhook-credential', 'webhook-disabled'})
     if scenario in {'approval-repointed', 'approval-unbound'}:
         assert result.returncode != 0
         assert 'restore native approval nodes' in result.stdout
@@ -486,10 +598,17 @@ appliance-a ansible_host=192.0.2.20
             assert not calls
         elif scenario.startswith('ee-'):
             assert 'BYOI requires a unique organization' in result.stdout
+        elif scenario in {'webhook-missing', 'webhook-foreign', 'webhook-duplicate'}:
+            assert 'Supply unique machine and optional cloud/webhook credentials' in result.stdout
+            assert not any(call['module'] == 'ansible.platform.role_team_assignment' for call in calls)
         elif scenario in {'team-collision', 'team-missing'}:
             assert not calls
-        elif scenario in {'gateway-team-missing', 'gateway-team-duplicate'}:
+        elif scenario == 'gateway-team-alias':
+            assert 'four distinct Gateway teams' in result.stdout
+            assert not any(call['module'] == 'ansible.platform.role_team_assignment' for call in calls)
+        elif scenario in {'gateway-team-missing', 'gateway-team-duplicate', 'gateway-team-foreign-id', 'gateway-team-unknown-id'}:
             assert 'Resolve unique Gateway teams' in result.stdout and 'censored' in result.stdout
+            assert not any(call['module'] == 'ansible.platform.role_team_assignment' for call in calls)
         elif not scenario.startswith('local-'):
             expected = ('Synchronize the BYOI automation Project' if scenario.startswith('automation-')
                         else 'Synchronize the BYOI inventory')
@@ -538,7 +657,7 @@ appliance-a ansible_host=192.0.2.20
         assert all(x['state'] == 'present' for x in [*inventory_calls, *hosts.values(), *groups])
     else:
         assert not inventory_calls
-    native = config['aap_inventory_mode'] != 'scm'
+    native = config['aap_evpn_inventory_mode'] != 'scm'
     jobs = [x['args'] for x in calls if x['module'] == 'ansible.controller.job_template' and x['args']['state'] == 'present']
     expected_jobs = {'EVPN Gateway - Deploy', 'EVPN Gateway - Deploy Preflight', 'EVPN Gateway - Health-Check',
                      'EVPN Gateway - Add-Stretch', 'EVPN Gateway - Add-Stretch Preflight'}
@@ -552,8 +671,10 @@ appliance-a ansible_host=192.0.2.20
     assert all(q['required'] and 'default' not in q for q in deploy['survey_spec']['spec'])
     assert not health['survey_enabled'] and 'survey_spec' not in health
     assert health['extra_vars'] == {}
-    assert deploy['extra_vars']['cac_governed'] is True
+    assert deploy['extra_vars']['aap_evpn_governed'] is True
     for job in jobs:
+        assert job['project'] == '4'
+        assert job['instance_groups'] == ['2']
         assert job['execution_environment'] == '3'
         assert job['prevent_instance_group_fallback'] and job['job_slice_count'] == 1
         assert not job['allow_simultaneous'] and not job['ask_variables_on_launch']
@@ -564,7 +685,7 @@ appliance-a ansible_host=192.0.2.20
             assert len(job['survey_spec']['spec']) == 5
             assert all(q['required'] and 'default' not in q for q in job['survey_spec']['spec'])
             assert job['extra_vars']['evpn_add_stretch'] is True
-            assert job['extra_vars']['cac_approval_timeout'] == config['aap_approval_timeout']
+            assert job['extra_vars']['aap_evpn_approval_timeout'] == config['aap_evpn_approval_timeout']
             assert job['extra_vars'].get('evpn_validate_only', False) is job['name'].endswith('Preflight')
             assert '32' in job['credentials']
         if job['name'] != 'EVPN Gateway - Health-Check':
@@ -578,7 +699,9 @@ appliance-a ansible_host=192.0.2.20
         assert wf['survey_enabled'] and not wf['ask_variables_on_launch']
         assert not wf['allow_simultaneous'] and not wf['ask_limit_on_launch'] and wf['limit'] == ''
         assert wf['extra_vars'] == {}
-        assert wf.get('webhook_service', '') == ('github' if not native and wf['name'] == 'EVPN Gateway - Deploy Workflow' else '')
+        has_webhook = not native and wf['name'] == 'EVPN Gateway - Deploy Workflow' and bool(config['aap_evpn_webhook_service'])
+        assert wf.get('webhook_service', '') == (config['aap_evpn_webhook_service'] if has_webhook else '')
+        assert wf.get('webhook_credential') == ('35' if has_webhook and config['aap_evpn_webhook_credential'] else None)
     schedule = next(x['args'] for x in calls if x['module'] == 'ansible.controller.schedule')
     assert schedule['unified_job_template'] == 'EVPN Gateway - Health-Check'
     assert schedule['limit'] == '' and schedule['extra_data'] == {}
@@ -590,16 +713,16 @@ appliance-a ansible_host=192.0.2.20
         assert schedule['rrule'] == expected_rule
     assignments = [x['args'] for x in platform_calls if x['module'] == 'ansible.platform.role_team_assignment']
     assert {target['name'] for grant in assignments for target in grant['assignment_objects']} == expected_jobs | expected_workflows
-    team_names = {str(10 + index): config['aap_' + name + '_team']
+    team_names = {str(10 + index): config['aap_evpn_' + name + '_team']
                   for index, name in enumerate(['operators', 'healthcheck', 'approvers', 'admins'])}
     assert all(a['team'] in team_names for a in assignments)
     permissions = {state: {(team_names[a['team']], a['role_definition'], obj['name']) for a in assignments if a['state'] == state
                           for obj in a['assignment_objects']} for state in ['present', 'absent']}
     assert not permissions['present'] & permissions['absent']
-    assert {x[1:] for x in permissions['present'] if x[0] == config['aap_healthcheck_team']} == {
-        (config['aap_role_definitions']['job_execute'], 'EVPN Gateway - Health-Check')}
-    assert {x[1:] for x in permissions['present'] if x[0] == config['aap_operators_team']} == {
-        (config['aap_role_definitions']['workflow_execute'], name) for name in expected_workflows}
+    assert {x[1:] for x in permissions['present'] if x[0] == config['aap_evpn_healthcheck_team']} == {
+        (config['aap_evpn_role_definitions']['job_execute'], 'EVPN Gateway - Health-Check')}
+    assert {x[1:] for x in permissions['present'] if x[0] == config['aap_evpn_operators_team']} == {
+        (config['aap_evpn_role_definitions']['workflow_execute'], name) for name in expected_workflows}
     inventory_id = next(call['id'] for call in calls if call['module'] == 'ansible.controller.inventory') if scenario.startswith('local-') else 5
     assert all(job['inventory'] == str(inventory_id) for job in jobs)
     nodes = [x['args'] for x in calls if x['module'] == 'ansible.controller.workflow_job_template_node' and x['args']['state'] == 'present']
@@ -610,7 +733,7 @@ appliance-a ansible_host=192.0.2.20
     assert all(not {'success_nodes', 'failure_nodes', 'always_nodes'} & node.keys() for node in creations)
     assert all(not node['failure_nodes'] and not node['always_nodes'] for node in links)
     assert all('approval_node' not in node and 'unified_job_template' not in node for node in links)
-    assert ('https://gateway.example.invalid/api/controller/v2/workflow_job_templates/' in result.stdout) is (not native)
+    assert ('https://gateway.example.invalid/api/controller/v2/workflow_job_templates/' in result.stdout) is (not native and bool(config['aap_evpn_webhook_service']))
 
 
 @pytest.mark.parametrize('case', [
@@ -701,30 +824,30 @@ class CallbackModule(CallbackBase):
             'blank-cloud-gateway': '', 'whitespace-cloud-gateway': '   ',
             'null-cloud-gateway': None, 'numeric-cloud-gateway': 123,
         }[case]
-    answers = {'aap_survey_stretches': json.dumps(model['stretches'])}
+    answers = {'aap_evpn_survey_stretches': json.dumps(model['stretches'])}
     for key, value in model['bgp'].items():
-        answers['aap_survey_' + key] = str(value)
+        answers['aap_evpn_survey_' + key] = str(value)
     for key, value in model['tunnel'].items():
         if key == 'mtu_mode':
             continue
         variable = {'type': 'transport', 'port': 'wireguard_port'}.get(key, key)
-        answers['aap_survey_' + variable] = value
+        answers['aap_evpn_survey_' + variable] = value
     if case in {'invalid-json', 'object', 'empty'}:
-        answers['aap_survey_stretches'] = {'invalid-json': '[broken', 'object': '{}', 'empty': '[]'}[case]
+        answers['aap_evpn_survey_stretches'] = {'invalid-json': '[broken', 'object': '{}', 'empty': '[]'}[case]
     if case == 'unsupported-transport':
-        answers['aap_survey_transport'] = 'ipsec'
+        answers['aap_evpn_survey_transport'] = 'ipsec'
     if case == 'string-vlan':
-        answers['aap_survey_stretches'] = json.dumps([dict(model['stretches'][0], vlan='100')])
+        answers['aap_evpn_survey_stretches'] = json.dumps([dict(model['stretches'][0], vlan='100')])
     if case == 'missing-all':
         answers = {}
     elif case == 'missing-asn':
-        del answers['aap_survey_onprem_asn']
+        del answers['aap_evpn_survey_onprem_asn']
     elif case == 'blank-asn':
-        answers['aap_survey_onprem_asn'] = ''
+        answers['aap_evpn_survey_onprem_asn'] = ''
     elif case == 'blank-stretches':
-        answers['aap_survey_stretches'] = '   '
+        answers['aap_evpn_survey_stretches'] = '   '
     elif case == 'null-address':
-        answers['aap_survey_onprem_ip'] = None
+        answers['aap_evpn_survey_onprem_ip'] = None
     saved_model = json.loads(json.dumps(model))
     if case == 'reordered-stretches':
         saved_model['stretches'].reverse()
@@ -776,7 +899,7 @@ class CallbackModule(CallbackBase):
     if case == 'literal-template':
         # Controller marks survey text unsafe: embedded Jinja must stay data.
         inputs.write_text(yaml.safe_dump(answers).replace(
-            'aap_survey_stretches: ', 'aap_survey_stretches: !unsafe ', 1))
+            'aap_evpn_survey_stretches: ', 'aap_evpn_survey_stretches: !unsafe ', 1))
     else:
         inputs.write_text(json.dumps(answers))
     artifacts = tmp_path / 'artifacts.json'
@@ -805,16 +928,16 @@ class CallbackModule(CallbackBase):
 
 def test_native_rbac_target_lists_cover_every_enabled_operation():
     data = load(CAC / 'vars/lifecycle.yml')
-    jobs = data['cac_job_templates']
+    jobs = data['aap_evpn_job_templates']
     def names(targets):
         return {item['name'] for item in targets}
-    assert names(data['cac_job_targets']) == names(jobs)
-    assert names(data['cac_mutation_targets']) == {job['name'] for job in jobs if job['operation'] != 'health-check'}
-    assert names(data['cac_health_targets']) == {job['name'] for job in jobs if job['operation'] == 'health-check'}
-    assert names(data['cac_workflow_targets']) == names(data['cac_workflows'])
-    grants = data['cac_rbac']
-    assert not any(grant['role_definition'] == '{{ aap_role_definitions.job_execute }}' and
-                   names(grant['assignment_objects']) & names(data['cac_mutation_targets']) for grant in grants)
+    assert names(data['aap_evpn_job_targets']) == names(jobs)
+    assert names(data['aap_evpn_mutation_targets']) == {job['name'] for job in jobs if job['operation'] != 'health-check'}
+    assert names(data['aap_evpn_health_targets']) == {job['name'] for job in jobs if job['operation'] == 'health-check'}
+    assert names(data['aap_evpn_workflow_targets']) == names(data['aap_evpn_workflows'])
+    grants = data['aap_evpn_rbac']
+    assert not any(grant['role_definition'] == '{{ aap_evpn_role_definitions.job_execute }}' and
+                   names(grant['assignment_objects']) & names(data['aap_evpn_mutation_targets']) for grant in grants)
 
 
 @pytest.mark.parametrize('case', ['valid', 'empty', 'missing-relay', 'missing-appliance', 'overlap', 'duplicate-address'])
@@ -933,7 +1056,7 @@ class ActionModule(ActionBase):
 
 @pytest.mark.parametrize('case', [
     'addition', 'readonly-checkout', 'repeat', 'conflict', 'stale', 'expired', 'failed-apply', 'save-failure', 'independent',
-    'scm-addition', 'scm-repeat', 'scm-independent', 'scm-unreviewed', 'scm-removal', 'scm-edit',
+    'scm-addition', 'scm-legacy-artifact', 'scm-repeat', 'scm-independent', 'scm-unreviewed', 'scm-removal', 'scm-edit',
     'scm-no-baseline', 'scm-reviewed-baseline', 'scm-baseline-conflict', 'scm-pending', 'scm-combined-stale', 'scm-shared-change', 'scm-advanced', 'scm-sync', 'scm-sync-failure',
     'webhook', 'webhook-gitlab', 'webhook-wrong-repo', 'webhook-wrong-ref', 'webhook-stale',
     'webhook-delete', 'webhook-event', 'webhook-stretch-only', 'webhook-advanced',
@@ -1056,7 +1179,7 @@ class ActionModule(ActionBase):
         elif url.endswith('/credentials'): data = {'results': [{'id': 8}, {'id': 9}]}
         elif url.endswith('/jobs'):
             data = {'results': [] if os.environ['NATIVE_CASE'] in {'scm-no-baseline', 'scm-reviewed-baseline', 'scm-baseline-conflict'} else
-                    [{'artifacts': {'cac_applied_state': state['baseline']}}]}
+                    [{'artifacts': {('cac_applied_state' if os.environ['NATIVE_CASE'] == 'scm-legacy-artifact' else 'aap_evpn_applied_state'): state['baseline']}}]}
         elif '/jobs/' in url:
             job_vars = {} if state.get('webhook') or os.environ['NATIVE_CASE'].startswith('governed-deploy') else {'evpn_add_stretch': True}
             if task_vars['awx_job_id'] == 11:
@@ -1122,11 +1245,11 @@ class CallbackModule(CallbackBase):
         'tunnel': {'type': 'wireguard', 'port': 51820, 'mtu_mode': 'safe',
                    'onprem_ip': '10.44.44.1', 'cloud_ip': '10.44.44.2', 'network_cidr': '10.44.44.0/24'}}
     if scm:
-        product_vars['aap_inventory_operation'] = 'deploy' if webhook else 'add-stretch'
+        product_vars['aap_evpn_inventory_operation'] = 'deploy' if webhook else 'add-stretch'
     if case in {'scm-reviewed-baseline', 'scm-baseline-conflict'}:
-        product_vars['aap_add_stretch_baseline'] = [dict(old, name='wrong')] if case == 'scm-baseline-conflict' else [old]
+        product_vars['aap_evpn_add_stretch_baseline'] = [dict(old, name='wrong')] if case == 'scm-baseline-conflict' else [old]
     if case == 'webhook-stretch-only':
-        product_vars['aap_inventory_operation'] = 'add-stretch'
+        product_vars['aap_evpn_inventory_operation'] = 'add-stretch'
     models = [{'name': name, 'address': '192.0.2.10' if name == 'relay' else name,
                'bgp': product_vars['bgp'], 'tunnel': product_vars['tunnel'],
                'private_ip': '', 'trunk': '', 'relay': 'relay' if name == 'appliance' else ''} for name in ['appliance', 'relay']]
@@ -1163,18 +1286,18 @@ class CallbackModule(CallbackBase):
         'cloud_workload': {'hosts': {} if discovery else {'workload': {'private_ip': '192.0.2.30'}}},
     }}}))
     answers = {'evpn_add_stretch': True, 'test_case': case, 'awx_job_id': 11, 'awx_workflow_job_id': 99,
-               'evpn_validate_only': True, 'cac_approval_timeout': 3600,
-               **{'aap_survey_stretch_' + {'onprem_gateway': 'gateway'}.get(key, key): value for key, value in addition.items()}}
+               'evpn_validate_only': True, 'aap_evpn_approval_timeout': 3600,
+               **{'aap_evpn_survey_stretch_' + {'onprem_gateway': 'gateway'}.get(key, key): value for key, value in addition.items()}}
     if scm:
-        answers.update(cac_governed=True, cac_inventory_source_id=6, cac_inventory_project_id=7,
-                       cac_inventory_repository='https://git.example.invalid/team/inventory.git',
-                       cac_inventory_branch='main', cac_automation_revision='a'*40)
+        answers.update(aap_evpn_governed=True, aap_evpn_inventory_source_id=6, aap_evpn_inventory_project_id=7,
+                       aap_evpn_inventory_repository='https://git.example.invalid/team/inventory.git',
+                       aap_evpn_inventory_branch='main', aap_evpn_automation_revision='a'*40)
     if webhook:
         answers['evpn_add_stretch'] = False
     if case.startswith('governed-deploy'):
-        answers.update(cac_governed=True, evpn_add_stretch=False, aap_survey_stretches=json.dumps(desired))
-        answers.update({'aap_survey_' + k: v for k, v in product_vars['bgp'].items()})
-        answers.update({'aap_survey_' + {'type': 'transport', 'port': 'wireguard_port'}.get(k, k): v
+        answers.update(aap_evpn_governed=True, evpn_add_stretch=False, aap_evpn_survey_stretches=json.dumps(desired))
+        answers.update({'aap_evpn_survey_' + k: v for k, v in product_vars['bgp'].items()})
+        answers.update({'aap_evpn_survey_' + {'type': 'transport', 'port': 'wireguard_port'}.get(k, k): v
                         for k, v in product_vars['tunnel'].items() if k != 'mtu_mode'})
     inputs = tmp_path / 'inputs.json'
     artifacts = tmp_path / 'artifacts.json'
@@ -1208,7 +1331,7 @@ class CallbackModule(CallbackBase):
         assert_success(sync)
         assert any('/inventory_sources/6/update' in url for url in json.loads(state.read_text())['sync_calls'])
     if case == 'governed-deploy-tunnel-mismatch':
-        answers['aap_survey_wireguard_port'] = int(answers['aap_survey_wireguard_port']) + 1
+        answers['aap_evpn_survey_wireguard_port'] = int(answers['aap_evpn_survey_wireguard_port']) + 1
     preflight = run(answers)
     rejected = {'conflict', 'scm-unreviewed', 'scm-removal', 'scm-edit', 'scm-no-baseline', 'scm-baseline-conflict', 'scm-shared-change',
                 'webhook-wrong-repo', 'webhook-wrong-ref', 'webhook-stale', 'webhook-delete', 'webhook-event',
@@ -1221,18 +1344,18 @@ class CallbackModule(CallbackBase):
     assert_success(preflight)
     assert not mutation.exists() and json.loads(state.read_text())['writes'] == 0
     evidence = json.loads(artifacts.read_text())
-    assert evidence['cac_approved_stretch']['context']['workload_peers'] == [
+    assert evidence['aap_evpn_approved_stretch']['context']['workload_peers'] == [
         {'name': 'workload', 'private_ip': '192.0.2.30'}]
     assert 'SYNTHETIC-INVENTORY-SECRET' not in artifacts.read_text()
     if case in {'scm-pending', 'scm-combined-stale'}:
-        assert evidence['cac_approved_stretch']['context']['additions'] == [addition, second]
-        assert evidence['cac_approved_stretch']['context']['existing'] == [old]
+        assert evidence['aap_evpn_approved_stretch']['context']['additions'] == [addition, second]
+        assert evidence['aap_evpn_approved_stretch']['context']['existing'] == [old]
     if case == 'scm-reviewed-baseline':
-        assert evidence['cac_approved_stretch']['context']['existing'] == [old]
+        assert evidence['aap_evpn_approved_stretch']['context']['existing'] == [old]
     if case == 'governed-deploy-peer-context':
-        evidence['cac_approved_stretch']['context']['workload_peers'][0]['private_ip'] = '192.0.2.99'
+        evidence['aap_evpn_approved_stretch']['context']['workload_peers'][0]['private_ip'] = '192.0.2.99'
     if discovery:
-        assert evidence['cac_approved_stretch']['context']['workload_peer_source'] == {
+        assert evidence['aap_evpn_approved_stretch']['context']['workload_peer_source'] == {
             'mode': 'discovery',
             'namespace': 'openshift-frr-k8s', 'label': 'app=frr-k8s', 'field': 'status.phase=Running'}
         changed = json.loads(state.read_text())
@@ -1270,9 +1393,9 @@ class CallbackModule(CallbackBase):
         changed['peers'] = {name: values['private_ip'] for name, values in peers.items()}
         state.write_text(json.dumps(changed))
     if case == 'scm-combined-stale':
-        evidence['cac_approved_stretch']['context']['additions'] = [addition]
+        evidence['aap_evpn_approved_stretch']['context']['additions'] = [addition]
     if case in {'expired', 'governed-deploy-expired'}:
-        evidence['cac_approved_stretch']['created_at'] = '2000-01-01T00:00:00Z'
+        evidence['aap_evpn_approved_stretch']['created_at'] = '2000-01-01T00:00:00Z'
     elif case in {'scm-advanced', 'webhook-advanced'}:
         changed = json.loads(state.read_text())
         changed['head'] = 'c'*40
@@ -1819,6 +1942,7 @@ def test_canonical_health_scope_excludes_pending_vnis_only_during_additive_valid
                 task['ansible.builtin.pause']['seconds'] = 0
     (tmp_path / 'deploy.yml').write_text(yaml.safe_dump(plays))
     (tmp_path / 'validate_inputs.yml').write_text((ROOT / 'ansible/playbooks/validate_inputs.yml').read_text())
+    (tmp_path / 'preflight.yml').write_text((ROOT / 'ansible/playbooks/preflight.yml').read_text())
     roles = tmp_path / 'roles'
     for name in ['evpn_cloud_infra', 'evpn_onprem_appliance', 'evpn_monitoring', 'evpn_health_check']:
         tasks = roles / name / 'tasks'
@@ -1837,6 +1961,8 @@ def test_canonical_health_scope_excludes_pending_vnis_only_during_additive_valid
         'line': "{{ 'pre' if evpn_validate_only | default(false) | bool else 'post' }}:{{ item.vlan }}",
     }
     (roles / 'evpn_health_check/tasks/main.yml').write_text(yaml.safe_dump([health]))
+    # Transport preflight has its own suite; isolate it from the VNI-scope contract.
+    (roles / 'evpn_health_check/tasks/preflight.yml').write_text('[]\n')
     meta = roles / 'evpn_health_check/meta'
     meta.mkdir()
     (meta / 'argument_specs.yml').write_text((ROOT / 'ansible/roles/evpn_health_check/meta/argument_specs.yml').read_text())
@@ -1887,7 +2013,7 @@ def test_regular_collection_playbooks_keep_static_and_discovered_peers(tmp_path,
 
     playbooks = tmp_path / 'playbooks'
     playbooks.mkdir()
-    for name in ['deploy', 'health-check', 'validate_inputs']:
+    for name in ['deploy', 'health-check', 'validate_inputs', 'preflight']:
         plays = load(ROOT / f'ansible/playbooks/{name}.yml')
         # Keep the actual entrypoint/control flow, shortening only its BGP wait.
         for play in plays:
@@ -1917,8 +2043,10 @@ def test_regular_collection_playbooks_keep_static_and_discovered_peers(tmp_path,
               {'ansible.builtin.assert': {'that': ["groups['cloud_workload'] == ['workload']",
                                                   "hostvars['workload'].private_ip == '192.0.2.30'",
                                                   'awx_job_id is not defined',
-                                                  'cac_approved_stretch is not defined']}}]
+                                                  'aap_evpn_approved_stretch is not defined']}}]
     (roles / 'evpn_health_check/tasks/main.yml').write_text(yaml.safe_dump(health))
+    # Exercise peer discovery independently of the transport-preflight contract.
+    (roles / 'evpn_health_check/tasks/preflight.yml').write_text('[]\n')
     plugins = tmp_path / 'collections/ansible_collections/kubernetes/core/plugins'
     (plugins / 'action').mkdir(parents=True)
     (plugins / 'modules').mkdir()

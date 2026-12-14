@@ -18,17 +18,17 @@
 
     - name: Initialize the management identity comparison for this job
       ansible.builtin.set_fact:
-        _cac_management_targets: []
+        _aap_evpn_management_targets: []
         cacheable: false
 
     - name: Collect management identities without contacting any target
       ansible.builtin.set_fact:
-        _cac_management_targets: "{{ (_cac_management_targets | default([])) + [hostvars[item].ansible_host | default(item) | string] }}"
+        _aap_evpn_management_targets: "{{ (_aap_evpn_management_targets | default([])) + [hostvars[item].ansible_host | default(item) | string] }}"
         cacheable: false
       loop: "{{ groups['cloud_infra'] + groups['onprem_appliances'] }}"
       no_log: true
 
     - name: Reject duplicate management targets across gateway inventory identities
       ansible.builtin.assert:
-        that: _cac_management_targets | unique | length == _cac_management_targets | length
+        that: _aap_evpn_management_targets | unique | length == _aap_evpn_management_targets | length
         fail_msg: Give each managed gateway one inventory identity; duplicate management addresses are not permitted.

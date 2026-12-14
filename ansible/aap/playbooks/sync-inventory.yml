@@ -7,13 +7,13 @@
   connection: local
   gather_facts: false
   vars:
-    _cac_api: "{{ lookup('ansible.builtin.env', 'CONTROLLER_HOST') | regex_replace('/$', '') }}/api/controller/v2"
+    _aap_evpn_api: "{{ lookup('ansible.builtin.env', 'CONTROLLER_HOST') | regex_replace('/$', '') }}/api/controller/v2"
   tasks:
     - name: Require the governed synchronization job
       ansible.builtin.assert:
         that:
           - awx_workflow_job_id is defined
-          - cac_inventory_source_id | int > 0
+          - aap_evpn_inventory_source_id | int > 0
           - not ansible_check_mode
           - lookup('ansible.builtin.env', 'CONTROLLER_HOST') is match('^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$')
           - lookup('ansible.builtin.env', 'CONTROLLER_OAUTH_TOKEN') | length > 0
@@ -23,4 +23,4 @@
     - name: Invoke only native Project and Inventory Source synchronization
       ansible.builtin.include_tasks: ../tasks/scm.yml
       vars:
-        cac_scm_action: sync
+        aap_evpn_scm_action: sync

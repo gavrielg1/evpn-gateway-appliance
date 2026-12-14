@@ -20,7 +20,7 @@ if grep -Ev "$allowed" <<<"$files"; then
 fi
 
 for need in meta/runtime.yml README.md aap/README.md aap/OPERATIONS.md \
-  aap/configure.yml aap/requirements.yml aap/vars/user_inputs.yml aap/vars/lifecycle.yml \
+  aap/configure.yml aap/cleanup.yml aap/requirements.yml aap/vars/user_inputs.yml aap/vars/lifecycle.yml \
   aap/tasks/inventory-local.yml aap/tasks/add-stretch.yml aap/tasks/execution-context.yml \
   aap/tasks/scm.yml aap/tasks/workload-peers.yml aap/playbooks/deploy.yml aap/playbooks/health-check.yml \
   aap/playbooks/sync-inventory.yml aap/playbooks/validate-targets.yml; do

@@ -37,14 +37,14 @@ Collection paths below. UI paths refer to AAP 2.7.
   organization/global administrator roles.
 - The user-supplied EE includes the reviewed Collection and its runtime
   dependencies; see [the EE contract](#user-supplied-execution-environment).
-  Optional `aap_cloud_credential`
+  Optional `aap_evpn_cloud_credential`
   is an existing runtime/discovery credential, not permission to provision AWS.
   If `cloud_workload` is empty, Deploy and Add-Stretch observe running frr-k8s
   nodes before approval and recheck the approved peers before mutation. Provide
   the working native Kubernetes connection in the execution pod, using kubeconfig,
   an attached credential or in-cluster authentication where configured. If an
   additional runtime credential is needed, reference it through
-  `aap_cloud_credential`. Discovery needs read access to the selected frr-k8s pods,
+  `aap_evpn_cloud_credential`. Discovery needs read access to the selected frr-k8s pods,
   possibly on another cluster. Connection selection and TLS use the existing
   Kubernetes configuration. Standalone Health-Check retains ordinary Collection
   discovery behavior.
@@ -125,12 +125,12 @@ is not already registered, then supply these references in private bootstrap
 inputs:
 
 ```yaml
-aap_execution_environment: '<EXISTING_AAP_EE_NAME>'
-aap_execution_environment_image: '<REGISTRY>/<REPOSITORY>@sha256:<APPROVED_DIGEST>'
+aap_evpn_execution_environment: '<EXISTING_AAP_EE_NAME>'
+aap_evpn_execution_environment_image: '<REGISTRY>/<REPOSITORY>@sha256:<APPROVED_DIGEST>'
 ```
 
 Use the exact registered name, uniquely resolvable by the bootstrap account. The
-EE must be global or in `aap_organization`. The complete image string must exactly
+EE must be global or in `aap_evpn_organization`. The complete image string must exactly
 match the AAP EE object's Image field and include its real registry manifest
 digest; a mutable tag or invented digest is not accepted. This references an
 existing resource and does not change its name, image or credentials.
@@ -226,56 +226,56 @@ ready for operation:
 
 ```yaml
 ---
-aap_organization: '<EXISTING_ORGANIZATION>'
-aap_project: '<EXISTING_AUTOMATION_PROJECT>'
-aap_project_revision: '<FULL_40_CHARACTER_SYNCHRONIZED_COMMIT_SHA>'
+aap_evpn_organization: '<EXISTING_ORGANIZATION>'
+aap_evpn_project: '<EXISTING_AUTOMATION_PROJECT>'
+aap_evpn_project_revision: '<FULL_40_CHARACTER_SYNCHRONIZED_COMMIT_SHA>'
 
-aap_inventory_mode: local_file
-aap_inventory_file: '/home/<USER>/.config/evpn-gateway/inventory/hosts.yml'
-aap_inventory: ''
-aap_inventory_source: ''
-aap_inventory_revision: ''
+aap_evpn_inventory_mode: local_file
+aap_evpn_inventory_file: '/home/<USER>/.config/evpn-gateway/inventory/hosts.yml'
+aap_evpn_inventory: ''
+aap_evpn_inventory_source: ''
+aap_evpn_inventory_revision: ''
 
-aap_execution_environment: '<EXISTING_EE_NAME>'
-aap_execution_environment_image: '<REGISTRY>/<REPOSITORY>@sha256:<REAL_64_CHARACTER_DIGEST>'
-aap_instance_group: '<EXISTING_CONTAINER_GROUP>'
-aap_machine_credential: '<EXISTING_MACHINE_CREDENTIAL>'
-aap_cloud_credential: ''
+aap_evpn_execution_environment: '<EXISTING_EE_NAME>'
+aap_evpn_execution_environment_image: '<REGISTRY>/<REPOSITORY>@sha256:<REAL_64_CHARACTER_DIGEST>'
+aap_evpn_instance_group: '<EXISTING_CONTAINER_GROUP>'
+aap_evpn_machine_credential: '<EXISTING_MACHINE_CREDENTIAL>'
+aap_evpn_cloud_credential: ''
 
-aap_operators_team: '<EXISTING_DEPLOY_TEAM>'
-aap_healthcheck_team: '<EXISTING_HEALTH_TEAM>'
-aap_approvers_team: '<EXISTING_APPROVAL_TEAM>'
-aap_admins_team: '<EXISTING_ADMINISTRATION_TEAM>'
-aap_role_definitions:
+aap_evpn_operators_team: '<EXISTING_DEPLOY_TEAM>'
+aap_evpn_healthcheck_team: '<EXISTING_HEALTH_TEAM>'
+aap_evpn_approvers_team: '<EXISTING_APPROVAL_TEAM>'
+aap_evpn_admins_team: '<EXISTING_ADMINISTRATION_TEAM>'
+aap_evpn_role_definitions:
   job_execute: JobTemplate Execute
   workflow_execute: WorkflowJobTemplate Execute
   workflow_approve: WorkflowJobTemplate Approve
   job_admin: JobTemplate Admin
   workflow_admin: WorkflowJobTemplate Admin
 
-aap_healthcheck_interval_minutes: 5
-aap_healthcheck_rrule: ''
-aap_approval_timeout: 3600
-aap_webhook_service: ''
-aap_webhook_credential: ''
+aap_evpn_healthcheck_interval_minutes: 5
+aap_evpn_healthcheck_rrule: ''
+aap_evpn_approval_timeout: 3600
+aap_evpn_webhook_service: ''
+aap_evpn_webhook_credential: ''
 ```
 
 | Input | Where to obtain it / required value |
 | --- | --- |
-| `aap_organization` | Name of your existing AAP organization |
-| `aap_project` | Existing automation Project containing the repository playbooks |
-| `aap_project_revision` | Full resolved SCM revision from successful Project synchronization, not its branch name |
-| `aap_inventory_mode` and inventory fields | Choose the local-file, existing or SCM example in [Provide your inventory](#provide-your-inventory) |
-| `aap_execution_environment` | Exact name of the existing global EE or an EE in the selected organization |
-| `aap_execution_environment_image` | Exact Image field of that EE, using a real immutable registry digest |
-| `aap_instance_group` | Existing Container Group with `max_concurrent_jobs: 1`; a registered Control/Execution instance is not this resource |
-| `aap_machine_credential` | Existing AAP Machine credential for gateway SSH and the necessary privilege escalation; actual usernames/keys stay in AAP credentials or supported connection settings |
-| `aap_cloud_credential` | Optional existing credential for workload discovery; leave empty when not required |
+| `aap_evpn_organization` | Name of your existing AAP organization |
+| `aap_evpn_project` | Existing automation Project containing the repository playbooks |
+| `aap_evpn_project_revision` | Full resolved SCM revision from successful Project synchronization, not its branch name |
+| `aap_evpn_inventory_mode` and inventory fields | Choose the local-file, existing or SCM example in [Provide your inventory](#provide-your-inventory) |
+| `aap_evpn_execution_environment` | Exact name of the existing global EE or an EE in the selected organization |
+| `aap_evpn_execution_environment_image` | Exact Image field of that EE, using a real immutable registry digest |
+| `aap_evpn_instance_group` | Existing Container Group with `max_concurrent_jobs: 1`; a registered Control/Execution instance is not this resource |
+| `aap_evpn_machine_credential` | Existing AAP Machine credential for gateway SSH and the necessary privilege escalation; actual usernames/keys stay in AAP credentials or supported connection settings |
+| `aap_evpn_cloud_credential` | Optional existing credential for workload discovery; leave empty when not required |
 | Four team references | Four distinct existing team names or uniquely resolvable references; numeric Gateway team IDs may be supplied as quoted strings |
-| `aap_role_definitions` | Native role-definition names or IDs for your AAP installation; retain the template values when they match |
-| `aap_healthcheck_interval_minutes` / `aap_healthcheck_rrule` | Positive interval or custom recurrence; an empty rule removes the managed schedule |
-| `aap_approval_timeout` | Approval-node timeout in seconds, integer 60–86400; default 3600 |
-| `aap_webhook_service` / `aap_webhook_credential` | Optional provider settings described in [Scheduling and GitOps](#scheduling-and-gitops); leave empty for initial UI-driven setup |
+| `aap_evpn_role_definitions` | Native role-definition names or IDs for your AAP installation; retain the template values when they match |
+| `aap_evpn_healthcheck_interval_minutes` / `aap_evpn_healthcheck_rrule` | Positive interval or custom recurrence; an empty rule removes the managed schedule |
+| `aap_evpn_approval_timeout` | Approval-node timeout in seconds, integer 60–86400; default 3600 |
+| `aap_evpn_webhook_service` / `aap_evpn_webhook_credential` | Optional provider settings described in [Scheduling and GitOps](#scheduling-and-gitops); leave empty for initial UI-driven setup |
 
 Complete the [EE checks](#user-supplied-execution-environment)
 before launching gateway operations. Keep deployment answers in operation surveys
@@ -306,12 +306,12 @@ Users provide their own host names and data in `hosts.yml`, `group_vars/` and
 References to **existing** organization, Project, EE, Container Group, credentials
 and teams remain environment-specific inputs. Existing/SCM inventory mode also
 needs a reference to the consumer-owned inventory. These resources are not renamed
-or created by setup. In `local_file` mode, `aap_inventory` is ignored: setup always
+or created by setup. In `local_file` mode, `aap_evpn_inventory` is ignored: setup always
 creates/updates `EVPN Gateway - Inventory` in the selected organization.
 Setup resolves teams within the Gateway organization and binds their numeric IDs.
 It prefers an EE owned by the selected Controller organization, falling back to
 a global EE when no organization-owned match exists; other organizations' EEs
-are ignored. Machine and optional cloud credentials must belong to the selected
+are ignored. Machine, optional cloud and enabled webhook credentials must belong to the selected
 Controller organization.
 Deployment values are supplied through the AAP launch survey; setup does not
 prefill topology answers. Reapplying setup manages the survey definitions and
@@ -333,14 +333,14 @@ obsolete memberships or hosts in AAP before retrying the import. Adding hosts or
 groups and reapplying an unchanged inventory remain supported. Preserve the
 intended complete gateway target set throughout this administrative change.
 
-| `aap_inventory_mode` | Input and behavior |
+| `aap_evpn_inventory_mode` | Input and behavior |
 | --- | --- |
 | `local_file` (default) | Read an absolute local YAML/INI inventory path plus adjacent variable files; create or update native AAP inventory, group and host records |
 | `existing` | Bind an existing inventory in the selected organization without importing or modifying its data during setup |
 | `scm` | Bind an existing SCM inventory source and verify its synchronized Git revision |
 
 All operations use the selected standard inventory. `local_file` creates/updates
-**EVPN Gateway - Inventory** and ignores `aap_inventory`; `existing` uses the named
+**EVPN Gateway - Inventory** and ignores `aap_evpn_inventory`; `existing` uses the named
 inventory. Add-Stretch saves its healthy complete target in that same AAP-owned
 inventory. AAP-owned modes have no synchronization sources; `scm` uses only its
 configured source and keeps Git authoritative. The Inventory Writer is a separate
@@ -432,14 +432,14 @@ dynamic plugin configurations or Vault-encrypted variable files.
 In your private bootstrap inputs, select:
 
 ```yaml
-aap_inventory_mode: local_file
-aap_inventory_file: /home/<USER>/.config/evpn-gateway/inventory/hosts.yml
-aap_inventory_source: ''
-aap_inventory_revision: ''
+aap_evpn_inventory_mode: local_file
+aap_evpn_inventory_file: /home/<USER>/.config/evpn-gateway/inventory/hosts.yml
+aap_evpn_inventory_source: ''
+aap_evpn_inventory_revision: ''
 ```
 
 Use an absolute path on the machine executing `configure.yml`. Setup creates or updates `EVPN Gateway - Inventory`. No inventory
-Project, Git commit or SCM source is needed. Select `aap_inventory_mode: scm`
+Project, Git commit or SCM source is needed. Select `aap_evpn_inventory_mode: scm`
 explicitly when using an SCM inventory source.
 
 Bootstrap uses `ansible-inventory --export --list` with the static YAML/INI
@@ -504,7 +504,7 @@ environment:
    or gateway health. Avoid `--vars` or dumping inventory JSON into shared logs.
 
 No automatic AAP-to-file export or Git write-back is implemented. If you no longer
-need local imports, use `aap_inventory_mode: existing` and set `aap_inventory` to
+need local imports, use `aap_evpn_inventory_mode: existing` and set `aap_evpn_inventory` to
 the same inventory's name; no migration or second inventory is required.
 
 **Existing and SCM inventories.**
@@ -512,10 +512,10 @@ the same inventory's name; no migration or second inventory is required.
 For an inventory maintained directly in AAP, use:
 
 ```yaml
-aap_inventory_mode: existing
-aap_inventory: EVPN Gateway Fabric
-aap_inventory_source: ''
-aap_inventory_revision: ''
+aap_evpn_inventory_mode: existing
+aap_evpn_inventory: EVPN Gateway Fabric
+aap_evpn_inventory_source: ''
+aap_evpn_inventory_revision: ''
 ```
 
 No source synchronization or inventory import runs in this mode. Populate the
@@ -525,10 +525,10 @@ before launch. AAP is the inventory authority for this operating model.
 For reviewed Git-backed inventory, retain the source and revision contract:
 
 ```yaml
-aap_inventory_mode: scm
-aap_inventory: EVPN Gateway Fabric
-aap_inventory_source: EVPN Gateway Inventory Source
-aap_inventory_revision: <FULL_SYNCHRONIZED_COMMIT_SHA>
+aap_evpn_inventory_mode: scm
+aap_evpn_inventory: EVPN Gateway Fabric
+aap_evpn_inventory_source: EVPN Gateway Inventory Source
+aap_evpn_inventory_revision: <FULL_SYNCHRONIZED_COMMIT_SHA>
 ```
 
 The existing source must use SCM, be successfully synchronized at the expected
@@ -569,7 +569,7 @@ credential. Keep it separate from the administrator token used for setup.
    entry point when present. Health-Check receives no API credential. Setup does
    not create a token or print its value. If using
    a different existing credential name, supply
-   `-e cac_inventory_writer_credential='<EXISTING_CREDENTIAL_NAME>'` during setup.
+   `-e aap_evpn_inventory_writer_credential='<EXISTING_CREDENTIAL_NAME>'` during setup.
 5. After setup creates the internal templates, grant the service identity read
    access to those templates/jobs and verify its API permissions. Ordinary
    operators still launch the workflow; they receive no raw JT execution or
@@ -641,10 +641,10 @@ inventory sources. Reapply the same private file to reconcile configuration;
 review the recap and resulting resources for errors or unintended changes.
 
 Projects may track `main`, a tag or an approved commit. Synchronize the Project
-first and copy its full resolved **SCM revision** into `aap_project_revision`.
+first and copy its full resolved **SCM revision** into `aap_evpn_project_revision`.
 Disable Project branch overrides and launch-time updates. In SCM inventory mode,
 also supply the inventory source's synchronized commit as
-`aap_inventory_revision` and disable launch-time updates on the source and its
+`aap_evpn_inventory_revision` and disable launch-time updates on the source and its
 Project. Review and update expected SHAs after an intentional synchronization;
 revision fields contain commits, not the word `main`.
 
@@ -679,10 +679,10 @@ Supply four existing, distinct teams in private bootstrap inputs:
 
 | Input | Managed direct permissions |
 | --- | --- |
-| `aap_operators_team` | Launch the governed Deploy and Add-Stretch workflows |
-| `aap_healthcheck_team` | Execute standalone Health-Check and manage its permitted native schedules |
-| `aap_approvers_team` | Approve the Deploy and Add-Stretch workflows |
-| `aap_admins_team` | Administer all managed Job Templates and both workflows |
+| `aap_evpn_operators_team` | Launch the governed Deploy and Add-Stretch workflows |
+| `aap_evpn_healthcheck_team` | Execute standalone Health-Check and manage its permitted native schedules |
+| `aap_evpn_approvers_team` | Approve the Deploy and Add-Stretch workflows |
+| `aap_evpn_admins_team` | Administer all managed Job Templates and both workflows |
 
 Create/select those teams before running setup. The playbook grants each team
 its listed native roles and removes conflicting direct execute, approve and
@@ -708,8 +708,8 @@ interval by default. Set the interval in your private bootstrap variables, then
 reapply `configure.yml`:
 
 ```yaml
-aap_healthcheck_interval_minutes: 15
-aap_healthcheck_rrule: "DTSTART:20260101T000000Z RRULE:FREQ=MINUTELY;INTERVAL={{ aap_healthcheck_interval_minutes }}"
+aap_evpn_healthcheck_interval_minutes: 15
+aap_evpn_healthcheck_rrule: "DTSTART:20260101T000000Z RRULE:FREQ=MINUTELY;INTERVAL={{ aap_evpn_healthcheck_interval_minutes }}"
 ```
 
 Set the recurrence rule as shown when enabling a previously disabled schedule.
@@ -723,7 +723,7 @@ iCalendar rule instead; this takes precedence over the interval. For example,
 start at a reviewed future UTC time and run every 15 minutes (replace the date):
 
 ```yaml
-aap_healthcheck_rrule: 'DTSTART:20300101T090000Z RRULE:FREQ=MINUTELY;INTERVAL=15'
+aap_evpn_healthcheck_rrule: 'DTSTART:20300101T090000Z RRULE:FREQ=MINUTELY;INTERVAL=15'
 ```
 
 The default rule has a stable UTC anchor of `20260101T000000Z`; a past start
@@ -737,7 +737,7 @@ For hosts that have not been deployed, explicitly disable the schedule until
 the first successful deployment and manual Health-Check:
 
 ```yaml
-aap_healthcheck_rrule: ''
+aap_evpn_healthcheck_rrule: ''
 ```
 
 This removes only the fixed managed schedule, retaining the Health-Check template.
@@ -753,12 +753,12 @@ Webhook eligibility is fixed per workflow in `lifecycle.yml`:
 | Deploy | `true` | Eligible for the optional GitOps receiver; a provider must also be configured |
 | Add-Stretch | `false` | Launched through its addition survey and approval workflow; no receiver |
 
-The default `aap_webhook_service: ''` keeps all receivers disabled even though
+The default `aap_evpn_webhook_service: ''` keeps all receivers disabled even though
 Deploy is eligible. Raw Job Templates never have a direct mutation webhook.
 
-Set `aap_webhook_service` to `github` or `gitlab` with `aap_inventory_mode: scm`
+Set `aap_evpn_webhook_service` to `github` or `gitlab` with `aap_evpn_inventory_mode: scm`
 to enable the native Deploy workflow receiver. Other inventory modes keep it
-disabled. `aap_webhook_credential` is an optional provider PAT for status callbacks,
+disabled. `aap_evpn_webhook_credential` is an optional provider PAT for status callbacks,
 not the generated signing key. Obtain that key privately in AAP; setup prints
 only the receiver URL. Register the URL and signing key in the inventory
 repository's webhook settings with **push events only**, HTTPS verification and
@@ -777,7 +777,7 @@ a fresh native inventory snapshot. Bootstrap itself does not run these updates.
 Enable webhook delivery after the first successful deployment and Health-Check.
 Inventory revisions must explicitly select the intended operation; see
 [GitOps deployment](OPERATIONS.md#gitops-deployment) for the reviewed inventory
-marker, execution flow and stale-request behavior. Set `aap_webhook_service: ''`
+marker, execution flow and stale-request behavior. Set `aap_evpn_webhook_service: ''`
 and reapply setup to disable the managed receiver.
 
 ## Verify the configured resources
@@ -786,7 +786,7 @@ Inspect the configured objects in the AAP UI before launching any gateway job:
 
 | Object | Verify |
 | --- | --- |
-| Automation Project | Synchronization succeeded at `aap_project_revision`; all required playbook paths are present, including `ansible/aap/playbooks/sync-inventory.yml` in SCM mode |
+| Automation Project | Synchronization succeeded at `aap_evpn_project_revision`; all required playbook paths are present, including `ansible/aap/playbooks/sync-inventory.yml` in SCM mode |
 | Inventory | Correct organization, host membership, management addresses and saved `stretches`, `bgp` and `tunnel`; required groups are nonempty and disjoint |
 | Execution Environment | Correct registered image digest and the runtime checks above pass |
 | Deploy Job Template | Fixed Project/inventory/EE/credential/Container Group bindings, required survey, no direct webhook and no ordinary-operator Execute grant |
@@ -818,3 +818,42 @@ the environment is ready for operation.
 | Active managed job blocks setup | Complete/cancel requests and pause schedules and other launchers before reapplying configuration |
 
 For failures after launching jobs, use [operation troubleshooting](OPERATIONS.md#approval-concurrency-and-retries).
+
+## Remove the AAP templates
+
+Use `cleanup.yml` when you want to remove the integration's AAP templates. It uses the
+same organization and authentication as setup, but does not require a working Project,
+runtime EE or Inventory Writer credential. Keep the administration Collections installed.
+
+Stop new launches, disable webhook delivery and pause schedules first. Complete or cancel
+pending/running jobs, including workflows waiting for approval. Cleanup refuses active managed
+jobs; this check is not a lock against another user launching a new request.
+
+From the repository root, preview the exact names and deletion changes:
+
+```bash
+ansible-playbook -i localhost, ansible/aap/cleanup.yml \
+  -e @"/path/to/user_inputs.yml" --check
+```
+
+After reviewing the preview, execute the same command without `--check`:
+
+```bash
+ansible-playbook -i localhost, ansible/aap/cleanup.yml \
+  -e @"/path/to/user_inputs.yml"
+```
+
+This removes the two lifecycle Workflow Job Templates, all six operation/internal Job
+Templates (including Inventory Sync if present), and schedules attached to those templates.
+The name list comes from `vars/lifecycle.yml`, including templates left by a previous inventory
+mode. Native AAP handles deletion of the workflow graph and object associations. Names identify
+managed objects, so review the preview if other administrators have reused those names.
+Review custom workflows that reference these Job Templates before deleting them.
+
+Projects, inventories and their saved desired state, credentials, teams, organizations, EEs
+and Container Groups are retained. No gateway operation or infrastructure teardown runs.
+Cleanup does not reconstruct direct grants previously removed by configuration. Verify the
+remaining Team Access in AAP after removal. Repeating cleanup is safe when the templates are
+already absent. Run `configure.yml` again if you want to recreate the integration.
+For SCM Add-Stretch after recreation, provide the reviewed `aap_evpn_add_stretch_baseline` in
+inventory Git if successful-run evidence is no longer available through the recreated templates.

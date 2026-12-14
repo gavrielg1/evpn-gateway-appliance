@@ -123,13 +123,13 @@ Use the configured SCM inventory/source and
 1. Supply a reviewed existing-state baseline. Normally the last successful
    managed Deploy/Add-Stretch job supplies it through native artifacts. For an
    existing fabric without that evidence, put its complete existing stretch
-   definitions in `aap_add_stretch_baseline` at inventory level in Git. Use the
+   definitions in `aap_evpn_add_stretch_baseline` at inventory level in Git. Use the
    same list-of-mappings schema as `stretches`; include every existing VLAN and
    all its settings. This is a reviewed before-state, not a copy of the new
    target with a guessed VLAN removed. No full Deploy is required for enrollment.
 2. Commit and review the complete previous state plus the requested addition in
    inventory Git. Set the nonsecret inventory variable
-   `aap_inventory_operation: add-stretch` in that change. This marker prevents the
+   `aap_evpn_inventory_operation: add-stretch` in that change. This marker prevents the
    Deploy webhook from applying the same revision as a full deployment.
 3. Launch **EVPN Gateway - Add-Stretch Workflow** and answer the five addition
    questions. The workflow synchronizes the native inventory Project/source,
@@ -143,7 +143,7 @@ Use the configured SCM inventory/source and
 
 Successful managed mutation artifacts take precedence over the optional Git
 baseline and bind the previously applied targets/shared settings. Before pruning
-that evidence, review and update `aap_add_stretch_baseline` to the complete current
+that evidence, review and update `aap_evpn_add_stretch_baseline` to the complete current
 applied state. Missing evidence and a missing baseline stop the request; a failed
 job never becomes an applied baseline. Both forms contain nonsecret target data.
 
@@ -151,7 +151,7 @@ For example, when VLAN 100 is already deployed and Git now requests 100, 300 and
 400, the fallback before-state contains only the complete existing VLAN 100:
 
 ```yaml
-aap_add_stretch_baseline:
+aap_evpn_add_stretch_baseline:
   - vlan: 100
     name: existing
     subnet: 10.42.1.0/24
@@ -250,7 +250,7 @@ An administrator must first enable the native receiver using
 For a reviewed full deployment, inventory `group_vars/all.yml` contains:
 
 ```yaml
-aap_inventory_operation: deploy
+aap_evpn_inventory_operation: deploy
 # Complete stretches, bgp and tunnel definitions are supplied here as usual.
 ```
 
@@ -277,7 +277,7 @@ Execution re-resolves the branch immediately before mutation. Approval for B
 cannot execute C. A changed revision requires a new workflow and approval under
 [the approved-context rules](#approval-concurrency-and-retries). The workflow
 never silently substitutes a newer commit or resolves Git conflicts.
-A revision marked `aap_inventory_operation: add-stretch` is rejected by full
+A revision marked `aap_evpn_inventory_operation: add-stretch` is rejected by full
 Deploy; launch the Add-Stretch survey workflow for it instead.
 
 When first enabling webhook delivery, verify the receiver with an isolated
@@ -360,11 +360,11 @@ not regenerate keys or restart its interface.
 | `wg: command not found`, missing role or Python library | Follow the [EE requirements and image checks](README.md#user-supplied-execution-environment), rebuild through your approved image process and register the reviewed digest |
 | Scope or survey mismatch | Nonempty disjoint gateway groups, unique management addresses and survey values matching saved desired state on every gateway |
 | Existing VLAN/VNI, prefix or route conflict | Review preflight output and correct the authoritative desired state or investigate live drift; do not force an additive operation to overwrite it |
-| SCM baseline unavailable | Supply the reviewed existing state as `aap_add_stretch_baseline` when successful managed-run evidence is unavailable; see [SCM additions](#add-stretch-survey-and-safe-operation) |
+| SCM baseline unavailable | Supply the reviewed existing state as `aap_evpn_add_stretch_baseline` when successful managed-run evidence is unavailable; see [SCM additions](#add-stretch-survey-and-safe-operation) |
 | Raw mutation template access denied | Operators launch the governed workflow; administrators review effective permissions if a user unexpectedly bypasses it |
 | Approval unavailable, stale or expired | Verify approver membership, inspect context changes and submit a fresh workflow; do not reuse another request's artifacts |
 | Health fails | Inspect the specific discovery, access, BGP, VTEP or tunnel assertion and resolve it before another mutation |
-| Webhook request rejected | Verify configured repository/ref, current synchronized commit and `aap_inventory_operation`; inspect sync/preflight output |
+| Webhook request rejected | Verify configured repository/ref, current synchronized commit and `aap_evpn_inventory_operation`; inspect sync/preflight output |
 | WireGuard identity/cache unavailable | Follow [identity and recovery requirements](#approval-concurrency-and-retries); preserve existing identities before retrying full Deploy |
 
 For configuration/API errors while running `configure.yml`, use

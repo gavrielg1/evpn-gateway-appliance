@@ -1,0 +1,101 @@
+---
+# Remove only this integration's named templates and their schedules. Reuse the
+# lifecycle definitions so cleanup includes SCM templates even in local_file mode.
+- name: Remove EVPN AAP templates without changing gateways or BYOI resources
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment:
+    CONTROLLER_OPTIONAL_API_URLPATTERN_PREFIX: /api/controller/
+  vars_files:
+    - vars/user_inputs.yml
+    - vars/lifecycle.yml
+  tasks:
+    - name: Require the organization whose managed templates will be removed
+      ansible.builtin.assert:
+        that:
+          - aap_evpn_organization is string
+          - aap_evpn_organization | length > 0
+        fail_msg: Supply the existing organization used by configure.yml.
+
+    - name: Require the same verified Gateway authentication as configuration
+      ansible.builtin.assert:
+        that:
+          - lookup('env', 'AAP_HOSTNAME') is match('^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$')
+          - lookup('env', 'AAP_HOSTNAME') | regex_replace('/$', '') == lookup('env', 'CONTROLLER_HOST') | regex_replace('/$', '')
+          - lookup('env', 'AAP_TOKEN') | length > 0
+          - lookup('env', 'AAP_TOKEN') == lookup('env', 'CONTROLLER_OAUTH_TOKEN')
+          - lookup('env', 'AAP_VALIDATE_CERTS') | default('true', true) | bool
+          - lookup('env', 'CONTROLLER_VERIFY_SSL') | default('true', true) | bool
+      no_log: true
+
+    - name: Resolve the selected Controller organization
+      ansible.builtin.set_fact:
+        _aap_evpn_cleanup_org: "{{ query('ansible.controller.controller_api', 'organizations', query_params={'name': aap_evpn_organization}) }}"
+        _aap_evpn_cleanup_schedules: []
+      no_log: true
+
+    - name: Require a unique existing organization
+      ansible.builtin.assert:
+        that: _aap_evpn_cleanup_org | length == 1
+        fail_msg: Cleanup requires one existing Controller organization; no resources were deleted.
+
+    - name: Resolve only the lifecycle templates in the selected organization
+      ansible.builtin.set_fact:
+        _aap_evpn_cleanup_workflows: >-
+          {{ query('ansible.controller.controller_api', 'workflow_job_templates',
+             query_params={'organization': _aap_evpn_cleanup_org[0].id, 'name__in': aap_evpn_workflows | map(attribute='name') | join(',')}, return_all=true) }}
+        _aap_evpn_cleanup_jobs: >-
+          {{ query('ansible.controller.controller_api', 'job_templates',
+             query_params={'organization': _aap_evpn_cleanup_org[0].id,
+                           'name__in': aap_evpn_job_templates | map(attribute='name') | join(',')}, return_all=true) }}
+      no_log: true
+
+    # Quiesce external launchers first. Like configuration, this is an activity
+    # check rather than a lock against new launches by users or external writers.
+    - name: Refuse cleanup while managed jobs or workflows are active
+      ansible.builtin.assert:
+        that: _active | length == 0
+        fail_msg: Complete or cancel active EVPN jobs/workflows and stop new launches before cleanup.
+      vars:
+        _history: "{{ 'workflow_jobs' if item.type == 'workflow_job_template' else 'jobs' }}"
+        _active: >-
+          {{ query('ansible.controller.controller_api', item.type ~ 's/' ~ (item.id | string) ~ '/' ~ _history ~ '/',
+             query_params={'status__in': 'new,pending,waiting,running'}, return_all=true) }}
+      loop: "{{ _aap_evpn_cleanup_workflows + _aap_evpn_cleanup_jobs }}"
+      no_log: true
+
+    - name: Resolve schedules belonging only to the managed templates
+      ansible.builtin.set_fact:
+        _aap_evpn_cleanup_schedules: >-
+          {{ _aap_evpn_cleanup_schedules + query('ansible.controller.controller_api', 'schedules',
+             query_params={'unified_job_template': item.id}, return_all=true) }}
+      loop: "{{ _aap_evpn_cleanup_workflows + _aap_evpn_cleanup_jobs }}"
+      no_log: true
+
+    - name: Show the scoped cleanup targets
+      ansible.builtin.debug:
+        msg:
+          workflows: "{{ _aap_evpn_cleanup_workflows | map(attribute='name') | list }}"
+          job_templates: "{{ _aap_evpn_cleanup_jobs | map(attribute='name') | list }}"
+          schedule_count: "{{ _aap_evpn_cleanup_schedules | length }}"
+
+    - name: Remove schedules attached to the managed templates
+      ansible.controller.schedule:
+        name: "{{ item | string }}"
+        state: absent
+      loop: "{{ _aap_evpn_cleanup_schedules | map(attribute='id') | list }}"
+
+    - name: Remove managed workflow templates before their job templates
+      ansible.controller.workflow_job_template:
+        name: "{{ item | string }}"
+        organization: "{{ _aap_evpn_cleanup_org[0].id | string }}"
+        state: absent
+      loop: "{{ _aap_evpn_cleanup_workflows | map(attribute='id') | list }}"
+
+    - name: Remove the managed operation and internal job templates
+      ansible.controller.job_template:
+        name: "{{ item | string }}"
+        organization: "{{ _aap_evpn_cleanup_org[0].id | string }}"
+        state: absent
+      loop: "{{ _aap_evpn_cleanup_jobs | map(attribute='id') | list }}"

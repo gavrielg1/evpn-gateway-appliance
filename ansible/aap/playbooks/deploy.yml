@@ -11,16 +11,16 @@
   become: false
   gather_facts: false
   vars:
-    _cac_api: "{{ lookup('ansible.builtin.env', 'CONTROLLER_HOST') | regex_replace('/$', '') }}/api/controller/v2"
+    _aap_evpn_api: "{{ lookup('ansible.builtin.env', 'CONTROLLER_HOST') | regex_replace('/$', '') }}/api/controller/v2"
   tasks:
     - name: Resolve declared peers or read-only Collection discovery
       ansible.builtin.include_tasks: ../tasks/workload-peers.yml
       vars:
-        cac_peer_action: resolve
+        aap_evpn_peer_action: resolve
 
     - name: Read the authoritative target and bind the native workflow context
       ansible.builtin.include_tasks: ../tasks/execution-context.yml
-      when: cac_governed | default(false) | bool or evpn_add_stretch | default(false) | bool
+      when: aap_evpn_governed | default(false) | bool or evpn_add_stretch | default(false) | bool
 
     # Use the validated snapshot only in this job. The Collection's existing
     # empty-group guards then skip rediscovery during deployment and post-health.
@@ -29,8 +29,8 @@
         name: "{{ item.name }}"
         groups: cloud_workload
         private_ip: "{{ item.private_ip }}"
-      loop: "{{ _cac_workload_peers }}"
-      when: _cac_peer_discovery
+      loop: "{{ _aap_evpn_workload_peers }}"
+      when: _aap_evpn_peer_discovery
       changed_when: false
 
 - name: Validate AAP deployment input shape before canonical deployment
@@ -41,27 +41,27 @@
   any_errors_fatal: true
   vars: &deployment_inputs
     stretches: >-
-      {{ hostvars.localhost._cac_stretch_target if evpn_add_stretch | default(false) | bool
-         else (hostvars.localhost._cac_stretch_target
-               if hostvars.localhost._cac_workflow.launch_type | default('') == 'webhook'
-               else aap_survey_stretches | from_json) }}
+      {{ hostvars.localhost._aap_evpn_stretch_target if evpn_add_stretch | default(false) | bool
+         else (hostvars.localhost._aap_evpn_stretch_target
+               if hostvars.localhost._aap_evpn_workflow.launch_type | default('') == 'webhook'
+               else aap_evpn_survey_stretches | from_json) }}
     bgp: >-
       {{ hostvars[inventory_hostname].bgp if (evpn_add_stretch | default(false) | bool or
-             hostvars.localhost._cac_workflow.launch_type | default('') == 'webhook') else
-         {'onprem_asn': aap_survey_onprem_asn | int,
-          'infra_asn': aap_survey_infra_asn | int,
-          'workload_asn': aap_survey_workload_asn | int,
-          'max_prefix': aap_survey_max_prefix | int} }}
+             hostvars.localhost._aap_evpn_workflow.launch_type | default('') == 'webhook') else
+         {'onprem_asn': aap_evpn_survey_onprem_asn | int,
+          'infra_asn': aap_evpn_survey_infra_asn | int,
+          'workload_asn': aap_evpn_survey_workload_asn | int,
+          'max_prefix': aap_evpn_survey_max_prefix | int} }}
     tunnel: >-
       {{ hostvars[inventory_hostname].tunnel if (evpn_add_stretch | default(false) | bool or
-             hostvars.localhost._cac_workflow.launch_type | default('') == 'webhook') else
+             hostvars.localhost._aap_evpn_workflow.launch_type | default('') == 'webhook') else
          hostvars[inventory_hostname].tunnel | default({}) |
-         combine({'type': aap_survey_transport,
-          'onprem_ip': aap_survey_onprem_ip, 'cloud_ip': aap_survey_cloud_ip,
-          'network_cidr': aap_survey_network_cidr, 'port': aap_survey_wireguard_port | int}) }}
-    evpn_existing_stretches: "{{ hostvars.localhost._cac_existing_stretches if evpn_add_stretch | default(false) | bool else [] }}"
-    evpn_requested_stretch: "{{ hostvars.localhost._cac_addition if evpn_add_stretch | default(false) | bool else {} }}"
-    evpn_stretch_additions: "{{ hostvars.localhost._cac_additions if evpn_add_stretch | default(false) | bool else [] }}"
+         combine({'type': aap_evpn_survey_transport,
+          'onprem_ip': aap_evpn_survey_onprem_ip, 'cloud_ip': aap_evpn_survey_cloud_ip,
+          'network_cidr': aap_evpn_survey_network_cidr, 'port': aap_evpn_survey_wireguard_port | int}) }}
+    evpn_existing_stretches: "{{ hostvars.localhost._aap_evpn_existing_stretches if evpn_add_stretch | default(false) | bool else [] }}"
+    evpn_requested_stretch: "{{ hostvars.localhost._aap_evpn_addition if evpn_add_stretch | default(false) | bool else {} }}"
+    evpn_stretch_additions: "{{ hostvars.localhost._aap_evpn_additions if evpn_add_stretch | default(false) | bool else [] }}"
   tasks:
     - name: Require the fixed operation mode rather than a survey override
       ansible.builtin.assert:
@@ -78,19 +78,19 @@
           - vars[item] | string | trim | length > 0
         fail_msg: Complete every required deployment survey question in the AAP launch dialog.
       loop:
-        - aap_survey_stretches
-        - aap_survey_onprem_asn
-        - aap_survey_infra_asn
-        - aap_survey_workload_asn
-        - aap_survey_max_prefix
-        - aap_survey_transport
-        - aap_survey_onprem_ip
-        - aap_survey_cloud_ip
-        - aap_survey_network_cidr
-        - aap_survey_wireguard_port
+        - aap_evpn_survey_stretches
+        - aap_evpn_survey_onprem_asn
+        - aap_evpn_survey_infra_asn
+        - aap_evpn_survey_workload_asn
+        - aap_evpn_survey_max_prefix
+        - aap_evpn_survey_transport
+        - aap_evpn_survey_onprem_ip
+        - aap_evpn_survey_cloud_ip
+        - aap_evpn_survey_network_cidr
+        - aap_evpn_survey_wireguard_port
       when:
         - not (evpn_add_stretch | default(false) | bool)
-        - hostvars.localhost._cac_workflow.launch_type | default('') != 'webhook'
+        - hostvars.localhost._aap_evpn_workflow.launch_type | default('') != 'webhook'
 
     - name: Require a complete nonempty JSON stretch list and supported transport
       ansible.builtin.assert:
@@ -140,14 +140,14 @@
           - hostvars[inventory_hostname].tunnel is defined
           - >-
             not (evpn_add_stretch | default(false) | bool) or
-            stretches | sort(attribute='vlan') == hostvars.localhost._cac_stretch_target
+            stretches | sort(attribute='vlan') == hostvars.localhost._aap_evpn_stretch_target
           - >-
             (evpn_add_stretch | default(false) | bool) or
             stretches | sort(attribute='vlan') == hostvars[inventory_hostname].stretches | sort(attribute='vlan')
           - >-
             not (evpn_add_stretch | default(false) | bool) or
             hostvars[inventory_hostname].stretches | sort(attribute='vlan') ==
-            hostvars.localhost._cac_inventory_variables.stretches | sort(attribute='vlan')
+            hostvars.localhost._aap_evpn_inventory_variables.stretches | sort(attribute='vlan')
           - bgp == hostvars[inventory_hostname].bgp
           - tunnel == hostvars[inventory_hostname].tunnel
         fail_msg: Import or update the complete inventory desired state, then enter matching survey values before requesting deployment.
@@ -165,13 +165,13 @@
   become: false
   gather_facts: false
   vars:
-    _cac_api: "{{ lookup('ansible.builtin.env', 'CONTROLLER_HOST') | regex_replace('/$', '') }}/api/controller/v2"
+    _aap_evpn_api: "{{ lookup('ansible.builtin.env', 'CONTROLLER_HOST') | regex_replace('/$', '') }}/api/controller/v2"
   tasks:
     - name: Reject changed inventory before progressing
       ansible.builtin.include_tasks: ../tasks/add-stretch.yml
       vars:
-        cac_inventory_action: check
-      when: cac_governed | default(false) | bool or evpn_add_stretch | default(false) | bool
+        aap_evpn_inventory_action: check
+      when: aap_evpn_governed | default(false) | bool or evpn_add_stretch | default(false) | bool
 
 - name: Invoke the existing Collection deployment after validation and approval
   ansible.builtin.import_playbook: ../../playbooks/deploy.yml
@@ -188,34 +188,34 @@
   become: false
   gather_facts: false
   vars:
-    _cac_api: "{{ lookup('ansible.builtin.env', 'CONTROLLER_HOST') | regex_replace('/$', '') }}/api/controller/v2"
+    _aap_evpn_api: "{{ lookup('ansible.builtin.env', 'CONTROLLER_HOST') | regex_replace('/$', '') }}/api/controller/v2"
   tasks:
     - name: Recheck inventory after read-only product preflight
       ansible.builtin.include_tasks: ../tasks/add-stretch.yml
       vars:
-        cac_inventory_action: check
+        aap_evpn_inventory_action: check
       when:
-        - cac_governed | default(false) | bool or evpn_add_stretch | default(false) | bool
+        - aap_evpn_governed | default(false) | bool or evpn_add_stretch | default(false) | bool
         - evpn_validate_only | default(false) | bool
 
     - name: Pass the exact validated context through native approval
       ansible.builtin.set_stats:
         data:
-          cac_approved_stretch:
-            context: "{{ _cac_stretch_context }}"
+          aap_evpn_approved_stretch:
+            context: "{{ _aap_evpn_stretch_context }}"
             created_at: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
         per_host: false
         aggregate: false
       when:
-        - cac_governed | default(false) | bool or evpn_add_stretch | default(false) | bool
+        - aap_evpn_governed | default(false) | bool or evpn_add_stretch | default(false) | bool
         - evpn_validate_only | default(false) | bool
 
     - name: Save the healthy complete target in the authoritative AAP inventory
       ansible.builtin.include_tasks: ../tasks/add-stretch.yml
       vars:
-        cac_inventory_action: persist
+        aap_evpn_inventory_action: persist
       when:
-        - cac_governed | default(false) | bool or evpn_add_stretch | default(false) | bool
+        - aap_evpn_governed | default(false) | bool or evpn_add_stretch | default(false) | bool
         - not (evpn_validate_only | default(false) | bool)
 
     # Native successful-job artifacts provide a reviewed applied baseline for
@@ -223,15 +223,15 @@
     - name: Record nonsecret applied state after successful gateway health and persistence
       ansible.builtin.set_stats:
         data:
-          cac_applied_state:
-            inventory: "{{ _cac_job.inventory }}"
-            targets: "{{ _cac_target_models }}"
-            workload_peers: "{{ _cac_workload_peers }}"
-            workload_peer_source: "{{ _cac_workload_peer_source }}"
-            target: "{{ _cac_stretch_target }}"
-            inventory_revision: "{{ _cac_inventory_revision }}"
+          aap_evpn_applied_state:
+            inventory: "{{ _aap_evpn_job.inventory }}"
+            targets: "{{ _aap_evpn_target_models }}"
+            workload_peers: "{{ _aap_evpn_workload_peers }}"
+            workload_peer_source: "{{ _aap_evpn_workload_peer_source }}"
+            target: "{{ _aap_evpn_stretch_target }}"
+            inventory_revision: "{{ _aap_evpn_inventory_revision }}"
         per_host: false
         aggregate: false
       when:
-        - cac_governed | default(false) | bool or evpn_add_stretch | default(false) | bool
+        - aap_evpn_governed | default(false) | bool or evpn_add_stretch | default(false) | bool
         - not (evpn_validate_only | default(false) | bool)
