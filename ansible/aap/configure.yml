@@ -225,7 +225,7 @@
       ansible.builtin.assert:
         that: >-
           ((_aap_evpn_templates | map(attribute='playbook') | list) +
-           ['ansible/playbooks/deploy.yml', 'ansible/playbooks/health-check.yml',
+           ['ansible/playbooks/deploy.yml', 'ansible/playbooks/health_check.yml',
             'ansible/playbooks/validate_inputs.yml',
             'ansible/aap/playbooks/validate-targets.yml']) |
           difference(_project_playbooks) | length == 0

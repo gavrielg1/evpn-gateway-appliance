@@ -23,7 +23,7 @@ Collection paths below. UI paths refer to AAP 2.7.
   launch-time Project updates disabled, containing the thin scope/survey adapters
   under `ansible/aap/playbooks/` (`deploy.yml`, `health-check.yml`,
   `validate-targets.yml`), and Collection playbooks `deploy.yml`, `validate_inputs.yml` and
-  `health-check.yml` under `ansible/playbooks/`. Project-root paths are used,
+  `health_check.yml` under `ansible/playbooks/`. Project-root paths are used,
   not Collection FQCNs.
 - An inventory selected through one of the modes below. For actual gateway
   operations, it contains provisioned `cloud_infra` and `onprem_appliances` hosts,
@@ -98,7 +98,7 @@ EE dependencies.
 **Role lookup.**
 
 The Collection deployment and health playbooks call `evpn_cloud_infra`,
-`evpn_onprem_appliance`, `evpn_monitoring` and `evpn_health_check` by short name;
+`evpn_onprem_appliance`, `evpn_monitoring` and `evpn_preflight` by short name;
 roles also include `evpn_frr`. Installing the Collection alone does not make its
 role directory a normal short-role search path. Configure the user-supplied EE's
 runtime `ANSIBLE_ROLES_PATH` to include the approved installed Collection's
@@ -150,7 +150,7 @@ user-supplied image without contacting gateway hosts:
 export EVPN_EE_IMAGE='<REGISTRY>/<REPOSITORY>@sha256:<APPROVED_DIGEST>'
 podman run --rm "$EVPN_EE_IMAGE" ansible --version
 podman run --rm "$EVPN_EE_IMAGE" ansible-galaxy collection list network.evpn_gateway
-podman run --rm "$EVPN_EE_IMAGE" ansible-doc -t role network.evpn_gateway.evpn_health_check
+podman run --rm "$EVPN_EE_IMAGE" ansible-doc -t role network.evpn_gateway.evpn_preflight
 podman run --rm "$EVPN_EE_IMAGE" wg --version
 podman run --rm "$EVPN_EE_IMAGE" ssh -V
 podman run --rm "$EVPN_EE_IMAGE" python3 -c \
@@ -174,7 +174,7 @@ podman run --rm -i "$EVPN_EE_IMAGE" python3 - <<'PY'
 from pathlib import Path
 from ansible import constants
 roles = ['evpn_cloud_infra', 'evpn_onprem_appliance', 'evpn_frr',
-         'evpn_monitoring', 'evpn_health_check']
+         'evpn_monitoring', 'evpn_preflight']
 paths = [Path(path).expanduser() for path in constants.DEFAULT_ROLES_PATH]
 for role in roles:
     assert any((path / role / 'tasks/main.yml').is_file() for path in paths), role + ' is missing from the short-role search path'
@@ -419,6 +419,9 @@ infra_relay_host: infra-router
 Start `group_vars/all.yml` from the Collection's
 [shared variable example](https://github.com/openshift/evpn-gateway-appliance/blob/main/ansible/inventory/group_vars/all.yml), and replace the
 example topology with the intended `tunnel`, `bgp` and complete `stretches` state.
+Also set `evpn_preflight_accept_internet_mode_limits: true`, which the WireGuard
+preflight requires, and set `evpn_preflight_workload_mtu` to your workload MTU
+(`0` reads it from the cluster).
 Use the supported WireGuard topology. Group-specific nonsecret overrides can go
 in `group_vars/cloud_infra.yml`. Named directories containing multiple YAML files,
 such as `group_vars/cloud_infra/`, are also loaded by Ansible.
@@ -455,8 +458,8 @@ its data. Reapplying the same inputs uses native resource reconciliation. Variab
 on imported records are replaced by their supplied definitions, except that an
 existing inventory-level `stretches` list is retained. This exception applies even
 if the local list contains newer edits: local reimport is not a way to change
-stretch desired state after AAP owns it. Omitted hosts, groups and memberships
-are preserved. Review the resulting AAP inventory before
+stretch desired state after AAP owns it. A local file that omits an existing host or group
+membership is rejected before AAP is updated. Review the resulting AAP inventory before
 launching a workflow. Remove obsolete records/variables explicitly through your
 administration process; this importer has no pruning mode.
 
@@ -655,7 +658,7 @@ ansible/aap/playbooks/deploy.yml
 ansible/aap/playbooks/health-check.yml
 ansible/aap/playbooks/validate-targets.yml
 ansible/playbooks/deploy.yml
-ansible/playbooks/health-check.yml
+ansible/playbooks/health_check.yml
 ansible/playbooks/validate_inputs.yml
 ```
 
@@ -829,17 +832,14 @@ Stop new launches, disable webhook delivery and pause schedules first. Complete 
 pending/running jobs, including workflows waiting for approval. Cleanup refuses active managed
 jobs; this check is not a lock against another user launching a new request.
 
-From the repository root, preview the exact names and deletion changes:
-
+With `EVPN_AAP_DIR` set as in the setup steps, preview the exact names and deletion changes:
 ```bash
-ansible-playbook -i localhost, ansible/aap/cleanup.yml \
+ansible-playbook -i localhost, "$EVPN_AAP_DIR/cleanup.yml" \
   -e @"/path/to/user_inputs.yml" --check
 ```
-
 After reviewing the preview, execute the same command without `--check`:
-
 ```bash
-ansible-playbook -i localhost, ansible/aap/cleanup.yml \
+ansible-playbook -i localhost, "$EVPN_AAP_DIR/cleanup.yml" \
   -e @"/path/to/user_inputs.yml"
 ```
 

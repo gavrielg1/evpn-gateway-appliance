@@ -148,8 +148,21 @@
             not (evpn_add_stretch | default(false) | bool) or
             hostvars[inventory_hostname].stretches | sort(attribute='vlan') ==
             hostvars.localhost._aap_evpn_inventory_variables.stretches | sort(attribute='vlan')
-          - bgp == hostvars[inventory_hostname].bgp
-          - tunnel == hostvars[inventory_hostname].tunnel
+          - >-
+            bgp | combine({'onprem_asn': bgp.onprem_asn | int,
+              'infra_asn': bgp.infra_asn | int, 'workload_asn': bgp.workload_asn | int,
+              'max_prefix': bgp.max_prefix | default(1000) | int}) ==
+            hostvars[inventory_hostname].bgp | combine({
+              'onprem_asn': hostvars[inventory_hostname].bgp.onprem_asn | int,
+              'infra_asn': hostvars[inventory_hostname].bgp.infra_asn | int,
+              'workload_asn': hostvars[inventory_hostname].bgp.workload_asn | int,
+              'max_prefix': hostvars[inventory_hostname].bgp.max_prefix | default(1000) | int})
+          - >-
+            tunnel | combine({'network_cidr': tunnel.network_cidr | default('10.44.44.0/24'),
+              'port': tunnel.port | int}) ==
+            hostvars[inventory_hostname].tunnel | combine({
+              'network_cidr': hostvars[inventory_hostname].tunnel.network_cidr | default('10.44.44.0/24'),
+              'port': hostvars[inventory_hostname].tunnel.port | int})
         fail_msg: Import or update the complete inventory desired state, then enter matching survey values before requesting deployment.
 
 - name: Run the existing Collection in read-only mode before approval or mutation

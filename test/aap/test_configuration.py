@@ -365,7 +365,7 @@ class LookupModule(LookupBase):
             variables = {'stretches': [{'vlan': 100, 'name': 'example'}, {'vlan': 300, 'name': 'workflow-added'}]} if scenario == 'local-owned' else {}
             return [{'id': 5, 'variables': json.dumps(variables)}]
         if resource.endswith('/playbooks/'):
-            return [['ansible/playbooks/deploy.yml', 'ansible/playbooks/health-check.yml',
+            return [['ansible/playbooks/deploy.yml', 'ansible/playbooks/health_check.yml',
                      'ansible/playbooks/validate_inputs.yml',
                      'ansible/aap/playbooks/deploy.yml',
                      'ansible/aap/playbooks/health-check.yml',
@@ -740,6 +740,8 @@ appliance-a ansible_host=192.0.2.20
     'valid', 'literal-template', 'invalid-json', 'object', 'empty', 'string-vlan', 'unsupported-transport',
     'missing-all', 'missing-asn', 'blank-asn', 'blank-stretches', 'null-address',
     'inventory-mismatch', 'inventory-tunnel-mismatch', 'inventory-missing-state', 'inventory-host-mismatch', 'reordered-stretches',
+    'inventory-default-max-prefix', 'inventory-default-network-cidr', 'inventory-quoted-numbers',
+    'inventory-max-prefix-mismatch', 'inventory-network-cidr-mismatch', 'inventory-invalid-asn', 'inventory-invalid-port',
     'no-mtu', 'safe-mtu', 'missing-workload', 'missing-peer-ip', 'blank-peer-ip', 'invalid-peer-ip-type',
     'missing-cloud-gateway', 'blank-cloud-gateway', 'whitespace-cloud-gateway',
     'null-cloud-gateway', 'numeric-cloud-gateway', 'missing-second-cloud-gateway',
@@ -857,6 +859,21 @@ class CallbackModule(CallbackBase):
         saved_model['tunnel']['port'] = int(model['tunnel']['port']) + 1
     elif case == 'inventory-missing-state':
         saved_model = {}
+    elif case == 'inventory-default-max-prefix':
+        del saved_model['bgp']['max_prefix']
+    elif case == 'inventory-default-network-cidr':
+        del saved_model['tunnel']['network_cidr']
+    elif case == 'inventory-quoted-numbers':
+        saved_model['bgp'] = {key: str(value) for key, value in saved_model['bgp'].items()}
+        saved_model['tunnel']['port'] = str(saved_model['tunnel']['port'])
+    elif case == 'inventory-max-prefix-mismatch':
+        saved_model['bgp']['max_prefix'] = 2000
+    elif case == 'inventory-network-cidr-mismatch':
+        saved_model['tunnel']['network_cidr'] = '10.44.44.0/25'
+    elif case == 'inventory-invalid-asn':
+        saved_model['bgp']['onprem_asn'] = 'not-an-asn'
+    elif case == 'inventory-invalid-port':
+        saved_model['tunnel']['port'] = 'not-a-port'
     inventory.write_text(yaml.safe_dump({'all': {'vars': saved_model, 'children': {
         'cloud_infra': {'hosts': {'relay': {'ansible_connection': 'local', 'ansible_host': '192.0.2.10'}}},
         'onprem_appliances': {'hosts': {'appliance': {'ansible_connection': 'local', 'infra_relay_host': 'relay'}}},
@@ -912,7 +929,8 @@ class CallbackModule(CallbackBase):
     result = subprocess.run(['ansible-playbook', '-i', str(inventory), str(source / 'deploy.yml'),
                              '-e', '@' + str(inputs)], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=45)
-    if case in {'valid', 'literal-template', 'reordered-stretches', 'no-mtu', 'safe-mtu', 'hostname-relay-address'}:
+    if case in {'valid', 'literal-template', 'reordered-stretches', 'no-mtu', 'safe-mtu', 'hostname-relay-address',
+                'inventory-default-max-prefix', 'inventory-default-network-cidr', 'inventory-quoted-numbers'}:
         assert_success(result)
         assert marker.exists()
         assert json.loads(artifacts.read_text()) == model
@@ -952,7 +970,7 @@ def test_health_scope_stops_false_green_jobs_before_the_canonical_boundary(tmp_p
     canonical = tmp_path / 'ansible/playbooks'
     canonical.mkdir()
     marker = tmp_path / 'health-called'
-    (canonical / 'health-check.yml').write_text(yaml.safe_dump([{
+    (canonical / 'health_check.yml').write_text(yaml.safe_dump([{
         'name': 'Record canonical health invocation only', 'hosts': 'cloud_infra:onprem_appliances',
         'connection': 'local', 'gather_facts': False, 'tasks': [{
             'name': 'Record the boundary in a private test directory',
@@ -1056,9 +1074,11 @@ class ActionModule(ActionBase):
 
 @pytest.mark.parametrize('case', [
     'addition', 'readonly-checkout', 'repeat', 'conflict', 'stale', 'expired', 'failed-apply', 'save-failure', 'independent',
+    'addition-defaults', 'addition-quoted-numbers',
     'scm-addition', 'scm-legacy-artifact', 'scm-repeat', 'scm-independent', 'scm-unreviewed', 'scm-removal', 'scm-edit',
     'scm-no-baseline', 'scm-reviewed-baseline', 'scm-baseline-conflict', 'scm-pending', 'scm-combined-stale', 'scm-shared-change', 'scm-advanced', 'scm-sync', 'scm-sync-failure',
     'webhook', 'webhook-gitlab', 'webhook-wrong-repo', 'webhook-wrong-ref', 'webhook-stale',
+    'webhook-defaults', 'webhook-quoted-numbers',
     'webhook-delete', 'webhook-event', 'webhook-stretch-only', 'webhook-advanced',
     'governed-deploy', 'governed-deploy-stale', 'governed-deploy-expired', 'governed-deploy-tunnel-mismatch',
     'governed-deploy-peer-change', 'governed-deploy-peer-added', 'governed-deploy-peer-removal',
@@ -1244,6 +1264,12 @@ class CallbackModule(CallbackBase):
         'bgp': {'onprem_asn': 65001, 'infra_asn': 65002, 'workload_asn': 65003, 'max_prefix': 1000},
         'tunnel': {'type': 'wireguard', 'port': 51820, 'mtu_mode': 'safe',
                    'onprem_ip': '10.44.44.1', 'cloud_ip': '10.44.44.2', 'network_cidr': '10.44.44.0/24'}}
+    if case.endswith('-defaults'):
+        del product_vars['bgp']['max_prefix']
+        del product_vars['tunnel']['network_cidr']
+    elif case.endswith('-quoted-numbers'):
+        product_vars['bgp'] = {key: str(value) for key, value in product_vars['bgp'].items()}
+        product_vars['tunnel']['port'] = str(product_vars['tunnel']['port'])
     if scm:
         product_vars['aap_evpn_inventory_operation'] = 'deploy' if webhook else 'add-stretch'
     if case in {'scm-reviewed-baseline', 'scm-baseline-conflict'}:
@@ -1625,7 +1651,7 @@ def test_additive_role_skips_full_deploy_cleanup_and_service_helpers(tmp_path, r
 
     forbid_mutation(tasks)
     (role / 'main.yml').write_text(yaml.safe_dump(tasks))
-    for name in ['validate.yml', 'nm_networking.yml']:
+    for name in ['validate.yml', 'preflight.yml', 'nm_networking.yml']:
         (role / name).write_text('- ansible.builtin.assert:\n    that: evpn_add_stretch | bool\n')
     frr = tmp_path / 'roles/evpn_frr/tasks'
     frr.mkdir(parents=True)
@@ -1933,7 +1959,7 @@ class ActionModule(ActionBase):
 def test_canonical_health_scope_excludes_pending_vnis_only_during_additive_validation(tmp_path, case):
     """Run the canonical entrypoint; record only the real health task's selected VNIs."""
     standalone_health = case.startswith('health-')
-    plays = load(ROOT / ('ansible/playbooks/health-check.yml' if standalone_health else 'ansible/playbooks/deploy.yml'))
+    plays = load(ROOT / ('ansible/playbooks/health_check.yml' if standalone_health else 'ansible/playbooks/deploy.yml'))
     for play in plays:
         if standalone_health:
             play['gather_facts'] = False
@@ -1943,13 +1969,16 @@ def test_canonical_health_scope_excludes_pending_vnis_only_during_additive_valid
     (tmp_path / 'deploy.yml').write_text(yaml.safe_dump(plays))
     (tmp_path / 'validate_inputs.yml').write_text((ROOT / 'ansible/playbooks/validate_inputs.yml').read_text())
     (tmp_path / 'preflight.yml').write_text((ROOT / 'ansible/playbooks/preflight.yml').read_text())
+    (tmp_path / 'health_check.yml').write_text((ROOT / 'ansible/playbooks/health_check.yml').read_text())
     roles = tmp_path / 'roles'
-    for name in ['evpn_cloud_infra', 'evpn_onprem_appliance', 'evpn_monitoring', 'evpn_health_check']:
+    for name in ['evpn_cloud_infra', 'evpn_onprem_appliance', 'evpn_monitoring', 'evpn_preflight']:
         tasks = roles / name / 'tasks'
         tasks.mkdir(parents=True)
         (tasks / 'main.yml').write_text('[]\n')
         (tasks / 'validate.yml').write_text('[]\n')
-    health = next(task for task in load(ROOT / 'ansible/roles/evpn_health_check/tasks/main.yml')
+        (tasks / 'preflight.yml').write_text('[]\n')
+        (tasks / 'health_check.yml').write_text('[]\n')
+    health = next(task for task in load(ROOT / 'ansible/roles/evpn_onprem_appliance/tasks/health_check.yml')
                   if task['name'] == 'HEALTH: Per-stretch checks')
     check = next(task for task in health['block'] if task['name'] == 'HEALTH [onprem]: remote VTEP present per VNI')
     # Replace the host command only; keep the production block scope, loop and host condition.
@@ -1960,12 +1989,7 @@ def test_canonical_health_scope_excludes_pending_vnis_only_during_additive_valid
         'path': str(marker), 'create': True, 'mode': '0600',
         'line': "{{ 'pre' if evpn_validate_only | default(false) | bool else 'post' }}:{{ item.vlan }}",
     }
-    (roles / 'evpn_health_check/tasks/main.yml').write_text(yaml.safe_dump([health]))
-    # Transport preflight has its own suite; isolate it from the VNI-scope contract.
-    (roles / 'evpn_health_check/tasks/preflight.yml').write_text('[]\n')
-    meta = roles / 'evpn_health_check/meta'
-    meta.mkdir()
-    (meta / 'argument_specs.yml').write_text((ROOT / 'ansible/roles/evpn_health_check/meta/argument_specs.yml').read_text())
+    (roles / 'evpn_onprem_appliance/tasks/health_check.yml').write_text(yaml.safe_dump([health]))
     old = {'vlan': 100, 'name': 'old', 'subnet': '198.51.100.0/24',
            'onprem_gateway': '198.51.100.1', 'cloud_gateway': '198.51.100.2'}
     addition = dict(old, vlan=300, name='new', subnet='192.0.2.0/24',
@@ -2005,7 +2029,7 @@ def test_canonical_health_scope_excludes_pending_vnis_only_during_additive_valid
 
 
 @pytest.mark.parametrize('operation,declared', [
-    ('deploy', False), ('deploy', True), ('health-check', False), ('health-check', True),
+    ('deploy', False), ('deploy', True), ('health_check', False), ('health_check', True),
 ])
 def test_regular_collection_playbooks_keep_static_and_discovered_peers(tmp_path, operation, declared):
     """Run canonical entrypoints with real discovery/FRR rendering and isolated host-task boundaries."""
@@ -2013,7 +2037,7 @@ def test_regular_collection_playbooks_keep_static_and_discovered_peers(tmp_path,
 
     playbooks = tmp_path / 'playbooks'
     playbooks.mkdir()
-    for name in ['deploy', 'health-check', 'validate_inputs', 'preflight']:
+    for name in ['deploy', 'health_check', 'validate_inputs', 'preflight']:
         plays = load(ROOT / f'ansible/playbooks/{name}.yml')
         # Keep the actual entrypoint/control flow, shortening only its BGP wait.
         for play in plays:
@@ -2022,11 +2046,13 @@ def test_regular_collection_playbooks_keep_static_and_discovered_peers(tmp_path,
                     task['ansible.builtin.pause']['seconds'] = 0
         (playbooks / f'{name}.yml').write_text(yaml.safe_dump(plays))
     roles = tmp_path / 'roles'
-    for name in ['evpn_cloud_infra', 'evpn_onprem_appliance', 'evpn_monitoring', 'evpn_health_check']:
+    for name in ['evpn_cloud_infra', 'evpn_onprem_appliance', 'evpn_monitoring', 'evpn_preflight']:
         tasks = roles / name / 'tasks'
         tasks.mkdir(parents=True)
         (tasks / 'main.yml').write_text('[]\n')
         (tasks / 'validate.yml').write_text('[]\n')
+        (tasks / 'preflight.yml').write_text('[]\n')
+        (tasks / 'health_check.yml').write_text('[]\n')
     infra = roles / 'evpn_cloud_infra/tasks'
     shutil.copy2(ROLE / 'tasks/discover_peers.yml', infra / 'discover_peers.yml')
     shutil.copy2(ROLE / 'tasks/onprem_peers.yml', infra / 'onprem_peers.yml')
@@ -2038,15 +2064,14 @@ def test_regular_collection_playbooks_keep_static_and_discovered_peers(tmp_path,
          'ansible.builtin.copy': {'dest': str(render), 'mode': '0600',
           'content': "{{ lookup('ansible.builtin.template', '" + str(ROLE / 'templates/frr-infra-relay.conf.j2') + "') }}"}},
     ]))
-    health = [*[task for task in load(ROOT / 'ansible/roles/evpn_health_check/tasks/main.yml') if task['name'] in {
-                  'Resolve relay on-prem peers', 'Discover OCP frr-k8s workload peers'}],
-              {'ansible.builtin.assert': {'that': ["groups['cloud_workload'] == ['workload']",
-                                                  "hostvars['workload'].private_ip == '192.0.2.30'",
-                                                  'awx_job_id is not defined',
-                                                  'aap_evpn_approved_stretch is not defined']}}]
-    (roles / 'evpn_health_check/tasks/main.yml').write_text(yaml.safe_dump(health))
-    # Exercise peer discovery independently of the transport-preflight contract.
-    (roles / 'evpn_health_check/tasks/preflight.yml').write_text('[]\n')
+    for role in ['evpn_cloud_infra', 'evpn_onprem_appliance']:
+        health = [*[task for task in load(ROOT / f'ansible/roles/{role}/tasks/health_check.yml') if task['name'] in {
+                      'Resolve relay on-prem peers', 'Discover OCP frr-k8s workload peers'}],
+                  {'ansible.builtin.assert': {'that': ["groups['cloud_workload'] == ['workload']",
+                                                      "hostvars['workload'].private_ip == '192.0.2.30'",
+                                                      'awx_job_id is not defined',
+                                                      'aap_evpn_approved_stretch is not defined']}}]
+        (roles / role / 'tasks/health_check.yml').write_text(yaml.safe_dump(health))
     plugins = tmp_path / 'collections/ansible_collections/kubernetes/core/plugins'
     (plugins / 'action').mkdir(parents=True)
     (plugins / 'modules').mkdir()
