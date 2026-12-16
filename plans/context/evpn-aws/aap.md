@@ -58,7 +58,7 @@ Assumptions:
 | [Collection metadata](../../../ansible/galaxy.yml) | `network.evpn_gateway` version `0.1.0`; `extensions/` and lab inventory are excluded from builds |
 | [Deploy](../../../ansible/playbooks/deploy.yml) | Validates both gateway roles, configures relay and appliance, waits for convergence and runs canonical health |
 | [Input validation](../../../ansible/playbooks/validate_inputs.yml) | Controller-side role validation before gateway mutation |
-| [Health-check](../../../ansible/playbooks/health-check.yml) | Invokes `evpn_health_check` against relay and appliance groups |
+| [Health-check](../../../ansible/playbooks/health_check.yml) | Invokes the `health_check` entry points of `evpn_cloud_infra` and `evpn_onprem_appliance` against their respective groups |
 | [On-prem argument specifications](../../../ansible/roles/evpn_onprem_appliance/meta/argument_specs.yml) | Defines nested stretch, BGP, tunnel and management inputs |
 | [WireGuard keys](../../../ansible/roles/evpn_cloud_infra/tasks/wireguard_keys.yml) | Generates keypairs with controller-side `wg` and loads a persistent local `.wg-keys/keys.yml` cache |
 | [Workload discovery](../../../ansible/roles/evpn_cloud_infra/tasks/discover_peers.yml) | Queries frr-k8s pods only when `cloud_workload` membership is absent |
