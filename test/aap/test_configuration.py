@@ -1954,7 +1954,7 @@ class ActionModule(ActionBase):
 
 @pytest.mark.parametrize('case', [
     'inventory', 'baseline', 'extra-vars', 'baseline-extra-vars', 'multiple',
-    'health-normal', 'health-additive', 'health-validation',
+    'health-normal', 'health-additive', 'health-validation', 'health-fabric-only', 'prehealth-workload-false',
 ])
 def test_canonical_health_scope_excludes_pending_vnis_only_during_additive_validation(tmp_path, case):
     """Run the canonical entrypoint; record only the real health task's selected VNIs."""
@@ -1990,6 +1990,10 @@ def test_canonical_health_scope_excludes_pending_vnis_only_during_additive_valid
         'line': "{{ 'pre' if evpn_validate_only | default(false) | bool else 'post' }}:{{ item.vlan }}",
     }
     (roles / 'evpn_onprem_appliance/tasks/health_check.yml').write_text(yaml.safe_dump([health]))
+    (roles / 'evpn_cloud_infra/tasks/health_check.yml').write_text(yaml.safe_dump([{
+        'ansible.builtin.assert': {'that': 'evpn_health_check_workload | bool'},
+        'when': 'evpn_validate_only | default(false) | bool',
+    }]))
     old = {'vlan': 100, 'name': 'old', 'subnet': '198.51.100.0/24',
            'onprem_gateway': '198.51.100.1', 'cloud_gateway': '198.51.100.2'}
     addition = dict(old, vlan=300, name='new', subnet='192.0.2.0/24',
@@ -1998,6 +2002,7 @@ def test_canonical_health_scope_excludes_pending_vnis_only_during_additive_valid
     target = [old, *additions]
     variables = {
         'ansible_connection': 'local', 'ansible_become': False, 'evpn_add_stretch': True,
+        'evpn_health_check_workload': case not in {'health-fabric-only', 'prehealth-workload-false'},
         'evpn_requested_stretch': addition, 'stretches': target,
         'tunnel': {'type': 'wireguard', 'cloud_ip': '10.44.44.2', 'onprem_ip': '10.44.44.1'},
     }
@@ -2023,9 +2028,12 @@ def test_canonical_health_scope_excludes_pending_vnis_only_during_additive_valid
                              '-e', '@' + str(extra)], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=30)
     assert_success(result)
+    if case == 'health-fabric-only':
+        assert not marker.exists()
+        return
     prefix = 'pre' if case == 'health-validation' else 'post'
     expected = [f'{prefix}:{item["vlan"]}' for item in target]
-    assert marker.read_text().splitlines() == (expected if standalone_health else ['pre:100', *expected])
+    assert marker.read_text().splitlines() == (expected if standalone_health else ['pre:100'])
 
 
 @pytest.mark.parametrize('operation,declared', [

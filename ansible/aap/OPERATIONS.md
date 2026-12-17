@@ -225,8 +225,12 @@ uses its configured inventory, Machine credential and EE, and the complete saved
 `stretches`, `bgp` and `tunnel` configuration. Managed hosts must already be deployed.
 
 The job invokes the Collection's canonical read-only health playbook. It checks
-FRR availability, expected BGP sessions and received EVPN prefixes, workload VTEP
-presence for each stretch, and WireGuard status for the supported transport.
+FRR availability, gateway BGP sessions and EVPN prefixes, and WireGuard status.
+Set `evpn_health_check_workload: true` in inventory to also require workload BGP
+sessions, workload EVPN prefixes and remote VTEPs for every stretch after workload
+route advertisements exist. These checks are disabled by default and during
+Deploy's post-health, allowing initial deployment before workload setup.
+Add-Stretch pre-health enables them for existing services, excluding pending VLANs.
 Privilege escalation can be required to inspect services and networking. Optional
 workload discovery reads the cluster and populates only job-local inventory.
 

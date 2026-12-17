@@ -97,6 +97,8 @@
   any_errors_fatal: true
   vars:
     evpn_validate_only: true
+    # Existing services must remain healthy before extending the fabric.
+    evpn_health_check_workload: true
   tasks:
     - name: Check the existing relay without changing WireGuard or routes
       ansible.builtin.include_role:
@@ -119,8 +121,6 @@
       ansible.builtin.include_role:
         name: evpn_cloud_infra
         tasks_from: health_check
-      vars:
-        evpn_health_check_workload: true
       when:
         - evpn_add_stretch | default(false) | bool
         - not (evpn_preflight_complete | default(false) | bool)
@@ -130,8 +130,6 @@
       ansible.builtin.include_role:
         name: evpn_onprem_appliance
         tasks_from: health_check
-      vars:
-        evpn_health_check_workload: true
       when:
         - evpn_add_stretch | default(false) | bool
         - not (evpn_preflight_complete | default(false) | bool)
