@@ -124,7 +124,7 @@ not an assertion that the baseline contains them.
 | `ansible/aap/playbooks/` | Thin operation/scope adapters; no duplicate product networking or bootc implementation |
 | `ansible/aap/README.md` | Consumer prerequisites, setup, launch, EE/secret contracts and troubleshooting |
 | `ansible/roles/` and `ansible/playbooks/` | Reuse Collection-owned WireGuard key recovery with local-cache compatibility; add reusable additive safeguards and read-only observations; bootc integration accompanies Upgrade |
-| `test/cac/` | Offline AAP resource, survey, scope and governance tests; excluded from the Collection artifact |
+| `test/aap/` | Offline AAP resource, survey, scope and governance tests; excluded from the Collection artifact |
 
 Place supported AAP content under `ansible/aap/`, inside the Collection root.
 Keep lab and Molecule content under excluded `extensions/`. Administration
@@ -162,8 +162,8 @@ and `EVPN Gateway - Scheduled Health-Check`.
 Local-file import will use `EVPN Gateway - Inventory`; existing/SCM modes will
 bind the supplied inventory reference.
 
-An empty `aap_healthcheck_rrule` will remove the managed schedule, while an empty
-`aap_webhook_service` will disable managed receivers. Superseded fixed Deploy
+An empty `aap_evpn_healthcheck_rrule` will remove the managed schedule, while an empty
+`aap_evpn_webhook_service` will disable managed receivers. Superseded fixed Deploy
 workflows will be retired after the replacement and grants are configured.
 Cleanup of managed resources must not interrupt active jobs or delete customer
 prerequisites. Upgrade will extend the same lifecycle rules when delivered.
@@ -265,6 +265,11 @@ target only after additive safety is established.
    safeguards; omission must not trigger unrelated resource pruning.
 5. Run canonical post-change health.
 
+With SCM inventory the complete target is already in the reviewed Git revision
+before step 1. With AAP-owned inventory the adapter saves the complete target
+only after step 5 succeeds, so a failed rollout leaves the previous target
+saved and the same addition is retried.
+
 For example, adding VLAN 300 to VLANs 100 and 200 produces a complete target of
 100, 200 and 300. Passing VLAN 300 alone to full deploy is unsafe. Survey/API
 inputs will not require manual baseline/target SHA selection or ancestry checks.
@@ -284,7 +289,7 @@ failed AAP jobs. Health will remain read-only and will not initialize keys or ru
 deploy to repair missing configuration. Scheduling and health-only launch access
 will use native AAP resources; no mutation approval is required.
 Initial scheduling will default to every five minutes through
-`aap_healthcheck_interval_minutes`, with `aap_healthcheck_rrule` for a custom rule
+`aap_evpn_healthcheck_interval_minutes`, with `aap_evpn_healthcheck_rrule` for a custom rule
 or explicit removal. Configuration-only tests and undeployed hosts must use an
 empty rule to prevent unintended health launches.
 
@@ -429,8 +434,8 @@ configuration-only testing.
 | Approvers | Approve the relevant workflow gates; separate from ordinary operator duties |
 | Platform administrators | Administer managed objects and customer-owned prerequisite bindings |
 
-The initial four references will be `aap_operators_team`, `aap_healthcheck_team`,
-`aap_approvers_team` and `aap_admins_team`, each resolving to a distinct existing
+The initial four references will be `aap_evpn_operators_team`, `aap_evpn_healthcheck_team`,
+`aap_evpn_approvers_team` and `aap_evpn_admins_team`, each resolving to a distinct existing
 team reference. The operator team will launch both Deploy and Add-Stretch
 workflows. Upgrade will extend the declarative resource and grant/revocation
 lists with its own delivery; its operation-specific references are not initial
@@ -519,7 +524,7 @@ ownership. Neither is part of the initial AAP object-configuration delivery.
 | Real AAP 2.7 | Resource creation/reapplication, Project/inventory synchronization, EE/credential bindings, templates, surveys, schedules, webhook authentication, RBAC and actual execution |
 | Real infrastructure | Disposable-fabric deploy/add-stretch/retry/health, plus real bootc VM image preparation, serial reboot/reconnect, traffic continuity, failure-stop and guarded recovery |
 
-The `test/cac/` suite will reuse repository tooling. Local command mocks
+The `test/aap/` suite will reuse repository tooling. Local command mocks
 and recording plugins will not prove API parameter support, scheduler behavior,
 authorization or reboot recovery.
 
@@ -618,9 +623,8 @@ configuration and its governance. It does not provision the AAP installation,
 Project, EE, execution group, credentials or teams.
 
 Each branch starts directly from the relevant current `main`; dependencies must
-merge to `main` first rather than using stacked branch ancestry. The existing
-combined implementation branch name remains `aap-deploy-health-cac` despite its
-expanded scope; this plan does not rename branches.
+merge to `main` first rather than using stacked branch ancestry. The combined
+implementation branch is `aap-integration-impl` (delivery 2 below).
 
 | Delivery / branch | Scope and subtasks | Acceptance evidence |
 | --- | --- | --- |
